@@ -67,6 +67,7 @@ export function useWebRemoteControlWorkspaceSync({
   platform,
   tabs,
   isDesktop,
+  hostEnabled = isDesktop,
   featureEnabled,
   hasCompletedFullTabRestore,
   reconnectingRemoteWorkspaceKeys,
@@ -75,13 +76,14 @@ export function useWebRemoteControlWorkspaceSync({
   platform: Pick<IPlatformService, "syncWebRemoteControlWorkspaces">;
   tabs: WindowTabState[];
   isDesktop: boolean;
+  hostEnabled?: boolean;
   featureEnabled: boolean;
   hasCompletedFullTabRestore: boolean;
   reconnectingRemoteWorkspaceKeys?: string[];
   remoteWorkspaceErrorByWorkspaceKey?: Record<string, string>;
 }): void {
   useEffect(() => {
-    if (!isDesktop || !hasCompletedFullTabRestore) return;
+    if ((!isDesktop && !hostEnabled) || !hasCompletedFullTabRestore) return;
     // 未运行时也必须发布本地+远端完整列表，否则登录后仅剩远端局部列表，丢失本地恢复目标。
     // 特性关闭时仍保留 Bot 已连接远端的绑定入口。
     const workspaces = featureEnabled
@@ -96,6 +98,7 @@ export function useWebRemoteControlWorkspaceSync({
     platform,
     tabs,
     isDesktop,
+    hostEnabled,
     featureEnabled,
     hasCompletedFullTabRestore,
     reconnectingRemoteWorkspaceKeys,

@@ -6,7 +6,7 @@
 import "core-js/stable/array/to-sorted";
 import "core-js/stable/array/to-reversed";
 import "core-js/stable/object/group-by";
-import { createWebPlatform } from "#src/platform/index.js";
+import { createWebPlatform, type WebRemoteControlHostClient } from "#src/platform/index.js";
 import {
   matchesWebRemoteControlRoutePath,
   resolveWebRemoteControlRoutePathFromBaseUrl,
@@ -38,7 +38,72 @@ import {
   resolveConversationShareCodeFromPath,
 } from "./share/conversationShareRoute.js";
 import { resolveWebThemePreference } from "./webThemePreference.js";
-import type { ServerRemoteInfo } from "@wcode/shared";
+import type {
+  ServerRemoteInfo,
+  WebRemoteControlStartOperationResult,
+  WebRemoteControlStatus,
+} from "@wcode/shared";
+
+/** 同源 HTTP 代理至 packages/server 的 `/api/web-remote-control/*`，复用会话 Cookie 鉴权。 */
+function createHttpWebRemoteControlHostClient(): WebRemoteControlHostClient {
+  return {
+    async start(context) {
+      const response = await fetch("/api/web-remote-control/start", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(context),
+      });
+      const body = (await response.json().catch(() => null)) as
+        | WebRemoteControlStartOperationResult
+        | { error?: string; status?: string }
+        | null;
+      if (!response.ok) {
+        const message =
+          body && "error" in body && typeof body.error === "string"
+            ? body.error
+            : `HTTP ${response.status}`;
+        throw new Error(message);
+      }
+      return body as WebRemoteControlStartOperationResult;
+    },
+    async stop() {
+      const response = await fetch("/api/web-remote-control/stop", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+    },
+    async getStatus() {
+      const response = await fetch("/api/web-remote-control/status", {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      return (await response.json()) as WebRemoteControlStatus;
+    },
+    notifyAuthStateChanged(change) {
+      void fetch("/api/web-remote-control/auth-state", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(change),
+      }).catch(() => {});
+    },
+    syncWorkspaces(workspaces) {
+      void fetch("/api/web-remote-control/workspaces", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workspaces }),
+      }).catch(() => {});
+    },
+  };
+}
 
 // 初始化主题：默认跟随系统外观，后续由 useTheme hook 接管。
 // 显式选择过的主题仍以 localStorage 为准；system 模式需要查询系统偏好。
@@ -298,7 +363,9 @@ async function bootstrapWebApp() {
     // 两个条件缺一不可：Server 所在机器要有图形文件管理器，且浏览器就在这台机器上。
     // 远端访问时这些操作会落在服务器上、用户看不到，因此按服务器模式关闭。
     const localMode = bootstrap.deploymentMode !== "server";
+    const webRemoteControlHost = createHttpWebRemoteControlHostClient();
     const platform = createWebPlatform({
+      webRemoteControlHost,
       canOpenLocalFiles: systemInfo?.canRevealPath === true && localMode,
       // 全部作用于 **Server 所在机器**：服务端会校验路径必须位于 workspace 根目录内。
       revealPath: (path) => services.systemService.revealPath(path),
@@ -325,6 +392,8 @@ async function bootstrapWebApp() {
             preferDirectoryBrowser
             supportsEmbeddedBrowser={false}
             allowRemoteWorkspace={false}
+            webRemoteControlFeatureEnabled
+            webRemoteControlHostEnabled
           />
         </WCodeIntlProvider>
       </AppErrorBoundary>,

@@ -38,6 +38,7 @@ import { useOAuth } from "@/hooks/useOAuth.js";
 import { useWCodeIntl } from "@/i18n/IntlProvider.js";
 import { logger } from "@/logger.js";
 import { getBotProviderRegionTagLabelId } from "@/botsUi.js";
+import { useWebRemoteControlCanPullMobileLogs } from "@/WebRemoteControlFeatureProvider.js";
 
 type RemoteControlBotProvider = Extract<BotProvider, "weixin" | "feishu" | "lark" | "telegram">;
 
@@ -94,6 +95,7 @@ export const WebRemoteControlDialog = memo(function WebRemoteControlDialogCompon
   initialTaskId?: string;
 }) {
   const platform = usePlatform();
+  const canPullMobileLogs = useWebRemoteControlCanPullMobileLogs();
   const { intl } = useWCodeIntl();
   const [status, setStatus] = useState<WebRemoteControlStatus>({
     status: "idle",
@@ -474,7 +476,7 @@ export const WebRemoteControlDialog = memo(function WebRemoteControlDialogCompon
                             {statusDetail}
                           </div>
                         </div>
-                        {status.mobileConnected ? (
+                        {status.mobileConnected && canPullMobileLogs ? (
                           <Button
                             type="button"
                             variant="outline"

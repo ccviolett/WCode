@@ -54,6 +54,7 @@ export function useRootPlatformEffects({
   reconnectingRemoteWorkspaceKeys = [],
   remoteWorkspaceErrorByWorkspaceKey = {},
   webRemoteControlFeatureEnabled = false,
+  webRemoteControlHostEnabled = false,
   hasCompletedFullTabRestore = true,
   intl,
   isRestoringOAuthSession,
@@ -95,6 +96,7 @@ export function useRootPlatformEffects({
   reconnectingRemoteWorkspaceKeys?: string[];
   remoteWorkspaceErrorByWorkspaceKey?: Record<string, string>;
   webRemoteControlFeatureEnabled?: boolean;
+  webRemoteControlHostEnabled?: boolean;
   hasCompletedFullTabRestore?: boolean;
   intl: ReturnType<typeof import("@/i18n/IntlProvider.js").useWCodeIntl>["intl"];
   isRestoringOAuthSession: boolean;
@@ -584,6 +586,7 @@ export function useRootPlatformEffects({
     platform,
     tabs,
     isDesktop: Boolean(isDesktop),
+    hostEnabled: Boolean(isDesktop || webRemoteControlHostEnabled),
     featureEnabled: webRemoteControlFeatureEnabled,
     hasCompletedFullTabRestore,
     reconnectingRemoteWorkspaceKeys,

@@ -99,6 +99,8 @@ export interface RootProps {
   initialWorkspaceLoadingFallback?: ReactNode;
   /** Web 远程控制入口能力开关；默认只在 development 启用 */
   webRemoteControlFeatureEnabled?: boolean;
+  /** 当前宿主是否支持作为手机 Web 远控 Host（桌面端默认继承 isDesktop，独立 Web Server 可显式开启） */
+  webRemoteControlHostEnabled?: boolean;
   /** Assistant code-comment 卡片灰度；默认关闭，关闭时保留原始 directive。 */
   assistantCodeCommentCardsEnabled?: boolean;
 }

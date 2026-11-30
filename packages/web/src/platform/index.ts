@@ -9,9 +9,15 @@ import {
 } from "@wcode/shared";
 import { playTaskNotificationSound } from "@wcode/ui";
 import { resolveWebCommunityUrl, resolveWebHelpConfig } from "#src/communityUrl.js";
-import type { WebRemoteControlPlatformProxy } from "#src/platform/contract.js";
+import type {
+  WebRemoteControlHostClient,
+  WebRemoteControlPlatformProxy,
+} from "#src/platform/contract.js";
 import { saveBrowserFile } from "#src/platform/saveBrowserFile.js";
-export type { WebRemoteControlPlatformProxy } from "#src/platform/contract.js";
+export type {
+  WebRemoteControlHostClient,
+  WebRemoteControlPlatformProxy,
+} from "#src/platform/contract.js";
 
 async function resolveFeedbackUrl(): Promise<string | undefined> {
   return (await resolveWebHelpConfig()).feedback_url;
@@ -19,6 +25,8 @@ async function resolveFeedbackUrl(): Promise<string | undefined> {
 
 export function createWebPlatform(options?: {
   externalWebRemoteControlProxy?: WebRemoteControlPlatformProxy;
+  /** 独立 Server 宿主的手机远控控制面；提供时允许 Web 工作台发起并管理手机远控。 */
+  webRemoteControlHost?: WebRemoteControlHostClient;
   /**
    * 在 Server 所在机器的文件管理器中定位路径。
    * Web 端不再有 Electron，能力由服务端 system.revealPath 提供；
@@ -38,6 +46,7 @@ export function createWebPlatform(options?: {
   canOpenLocalFiles?: boolean;
 }): IPlatformService {
   const platformProxy = options?.externalWebRemoteControlProxy;
+  const remoteControlHost = options?.webRemoteControlHost;
 
   // getInstalledEditors 会在多个菜单渲染路径里被调用，缓存一次结果即可；
   // 服务端编辑器安装状态在会话内不会变化。
@@ -96,14 +105,29 @@ export function createWebPlatform(options?: {
       };
     },
     cancelPendingRemoteConnection: (_requestId?: string) => Promise.resolve(),
-    // Web 端不作为 Web 远程控制的发起端，保留空实现以兼容统一接口。
-    startWebRemoteControl: () =>
-      Promise.reject(new Error("Web remote control can only be started from desktop")),
-    stopWebRemoteControl: () => Promise.resolve(),
+    // 独立 Server 宿主提供 webRemoteControlHost 时，允许 Web 端直接发起/停止/同步手机远控；
+    // 未提供（如手机远控被控端或静态分享页）时保持显式拒绝。
+    startWebRemoteControl: (context) =>
+      remoteControlHost
+        ? remoteControlHost.start(context)
+        : Promise.reject(new Error("Web remote control host is unavailable")),
+    stopWebRemoteControl: () => (remoteControlHost ? remoteControlHost.stop() : Promise.resolve()),
     getWebRemoteControlStatus: () =>
-      Promise.resolve<WebRemoteControlStatus>({
-        status: "idle",
-      }),
+      remoteControlHost
+        ? remoteControlHost.getStatus()
+        : Promise.resolve<WebRemoteControlStatus>({
+            status: "idle",
+          }),
+    ...(remoteControlHost
+      ? {
+          notifyWebRemoteControlAuthStateChanged: (change) => {
+            remoteControlHost.notifyAuthStateChanged(change);
+          },
+          syncWebRemoteControlWorkspaces: (workspaces) => {
+            remoteControlHost.syncWorkspaces(workspaces);
+          },
+        }
+      : {}),
     disposeRemoteSession: () => Promise.resolve(),
     isDockerAvailable: () =>
       platformProxy

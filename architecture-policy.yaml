@@ -1980,6 +1980,23 @@ modules:
     layers:
       adapters: .
     owner: runtime
+  # server-web-remote-control：由 architecture:adopt 登记
+  - id: server-web-remote-control
+    roots:
+      - packages/server/src/web-remote-control
+    managed: true
+    requires:
+      - client
+      - rpc
+      - services
+      - shared
+      - web-remote-relay
+    publicEntrypoints:
+      - packages/server/src/web-remote-control/index.ts
+      - packages/server/src/web-remote-control/contract.ts
+    layers:
+      adapters: .
+    owner: remote
 global:
   newFilesEnforcedSince: 2026-09-10
   acceptedUpstreamCommits: []

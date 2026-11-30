@@ -36,15 +36,23 @@ import {
   WCODE_RPC_HOST_CAPABILITY_HEADER,
   WCODE_COMPATIBILITY_MANIFEST,
   WCODE_VERSION,
+  webRemoteControlAuthStateChangeSchema,
   type BotProvider,
   type ServerRemoteInfo,
   type ServerRemoteWorkspaceInfo,
+  type WebRemoteControlContext,
+  type WebRemoteControlWorkspaceTarget,
 } from "@wcode/shared";
+import { WebRemoteControlV2ConnectionError } from "@wcode/shared/web-remote-relay";
 import {
   SourceServerWorkspaceIdentityChannelServer,
   type SourceServerWorkspaceIdentityMapper,
 } from "@wcode/services/node";
 import { createHostCapabilityStore } from "./hostCapability.js";
+import {
+  createServerWebRemoteControlManager,
+  type ServerWebRemoteControlManager,
+} from "./web-remote-control/index.js";
 
 function wrapWebSocket(ws: WebSocket): ISocket {
   const onData = new Emitter<VSBuffer>();
@@ -154,6 +162,7 @@ export interface HttpServerOptions {
   spaFallback?: boolean;
   staticRoot?: string;
   workspaces?: ServerRemoteWorkspaceInfo[];
+  webRemoteControlManager?: ServerWebRemoteControlManager;
 }
 
 function readTrimmedEnv(name: string): string | undefined {
@@ -421,6 +430,14 @@ export function createHttpServer(
   const app = new Hono();
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
   const hostCapabilities = createHostCapabilityStore();
+  const ownsRemoteControlManager = !options.webRemoteControlManager;
+  const webRemoteControlManager =
+    options.webRemoteControlManager ??
+    createServerWebRemoteControlManager({
+      services,
+      defaultWorkspaces: () => resolveServerWorkspaces(options),
+      deviceName: options.name?.trim() || readTrimmedEnv("WCODE_SERVER_NAME") || hostname(),
+    });
 
   const authToken = options.authToken?.trim();
   if (authToken) {
@@ -446,6 +463,64 @@ export function createHttpServer(
 
   app.get("/api/server-info", (c) => c.json(createServerInfo(options, detectDeployment(c))));
   app.post("/api/rpc-host-capability", (c) => c.json(hostCapabilities.issue()));
+
+  // 独立 Server 手机 Web 远控控制面：复用 /api/* 现有鉴权中间件，唯一状态归 ServerWebRemoteControlManager。
+  app.get("/api/web-remote-control/status", (c) => c.json(webRemoteControlManager.getStatus()));
+  app.post("/api/web-remote-control/start", async (c) => {
+    const rawBody = (await c.req
+      .json()
+      .catch(() => null)) as Partial<WebRemoteControlContext> | null;
+    const defaultWorkspacePath = resolveServerWorkspaces(options)[0]?.path ?? process.cwd();
+    const workspacePath =
+      typeof rawBody?.workspacePath === "string" && rawBody.workspacePath.trim()
+        ? rawBody.workspacePath.trim()
+        : defaultWorkspacePath;
+    const context: WebRemoteControlContext = {
+      workspacePath,
+      ...(typeof rawBody?.workspaceIdentity === "string" && rawBody.workspaceIdentity.trim()
+        ? { workspaceIdentity: rawBody.workspaceIdentity.trim() }
+        : {}),
+      ...(typeof rawBody?.remoteSessionId === "string" && rawBody.remoteSessionId.trim()
+        ? { remoteSessionId: rawBody.remoteSessionId.trim() }
+        : {}),
+      ...(typeof rawBody?.initialTaskId === "string" && rawBody.initialTaskId.trim()
+        ? { initialTaskId: rawBody.initialTaskId.trim() }
+        : {}),
+    };
+    try {
+      const result = await webRemoteControlManager.start(context);
+      return c.json(result, 200);
+    } catch (error) {
+      if (error instanceof WebRemoteControlV2ConnectionError && error.reason === "auth-required") {
+        return c.json({ status: "auth-required", error: "auth-required" }, 401);
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      return c.json({ error: message }, 502);
+    }
+  });
+  app.post("/api/web-remote-control/stop", async (c) => {
+    await webRemoteControlManager.stop();
+    return c.json({ ok: true });
+  });
+  app.post("/api/web-remote-control/auth-state", async (c) => {
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = webRemoteControlAuthStateChangeSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid auth state change payload" }, 400);
+    }
+    webRemoteControlManager.notifyAuthStateChanged(parsed.data);
+    return c.json({ ok: true });
+  });
+  app.post("/api/web-remote-control/workspaces", async (c) => {
+    const rawBody = (await c.req.json().catch(() => null)) as {
+      workspaces?: WebRemoteControlWorkspaceTarget[];
+    } | null;
+    if (!rawBody || !Array.isArray(rawBody.workspaces)) {
+      return c.json({ error: "Invalid workspaces payload" }, 400);
+    }
+    webRemoteControlManager.syncWorkspaces(rawBody.workspaces);
+    return c.json({ ok: true });
+  });
 
   // 普通 `/ws` 永远是 terminal-client；浏览器/任意客户端设置旧 mode header
   // 都不能再把自己提升为 trusted host。
@@ -558,6 +633,11 @@ export function createHttpServer(
   });
 
   injectWebSocket(server);
+  if (ownsRemoteControlManager) {
+    server.on("close", () => {
+      webRemoteControlManager.dispose();
+    });
+  }
 
   return server;
 }
