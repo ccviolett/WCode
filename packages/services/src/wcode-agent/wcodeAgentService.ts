@@ -475,6 +475,9 @@ const PLUGIN_MANAGEMENT_REQUEST_TIMEOUT_MS = 5 * 60_000;
 const CHILD_PROCESSES_REQUEST_TIMEOUT_MS = 800;
 const PLUGIN_OPERATION_CANCEL_REQUEST_TIMEOUT_MS = 5_000;
 const SESSION_COMPACT_REQUEST_TIMEOUT_MS = 5 * 60_000;
+// Bugfix(Spec 001 / AC-015)：7 个 DWF 详情/目录/产物查询均为纯只读 RPC；
+// 100 并发下若单次慢读超时，仅应让对应侧栏报错重试，绝不能触发 180s Watchdog 回收整棵 CLI 进程树。
+const WORKFLOW_READ_ONLY_REQUEST_OPTIONS = { invalidateConnectionOnTimeout: false } as const;
 
 interface PendingPermissionRequest {
   client: WCodeProtocolClient;
@@ -7529,6 +7532,7 @@ export function createWCodeAgentService(
           ...(params.limit !== undefined ? { limit: params.limit } : {}),
         },
         v4ConversationWorkflowRunEventsResultSchema,
+        WORKFLOW_READ_ONLY_REQUEST_OPTIONS,
       );
     },
 
@@ -7543,6 +7547,7 @@ export function createWCodeAgentService(
           ...(params.limit !== undefined ? { limit: params.limit } : {}),
         },
         v4ConversationWorkflowRunsResultSchema,
+        WORKFLOW_READ_ONLY_REQUEST_OPTIONS,
       );
     },
 
@@ -7557,6 +7562,7 @@ export function createWCodeAgentService(
         V4_METHODS.conversationWorkflowRunArtifacts,
         { ...coldResumeWorkspace(params), sessionId: params.sessionId, runId: params.runId },
         v4ConversationWorkflowRunArtifactsResultSchema,
+        WORKFLOW_READ_ONLY_REQUEST_OPTIONS,
       );
     },
 
@@ -7577,6 +7583,7 @@ export function createWCodeAgentService(
           ...(params.limit !== undefined ? { limit: params.limit } : {}),
         },
         v4ConversationWorkflowRunArtifactDataResultSchema,
+        WORKFLOW_READ_ONLY_REQUEST_OPTIONS,
       );
     },
 
@@ -7598,6 +7605,7 @@ export function createWCodeAgentService(
           limit: params.limit,
         },
         v4ConversationWorkflowRunArtifactReadResultSchema,
+        WORKFLOW_READ_ONLY_REQUEST_OPTIONS,
       );
     },
 
@@ -7611,6 +7619,7 @@ export function createWCodeAgentService(
         V4_METHODS.conversationWorkflowRunWorkspace,
         { ...coldResumeWorkspace(params), sessionId: params.sessionId, runId: params.runId },
         v4ConversationWorkflowRunWorkspaceResultSchema,
+        WORKFLOW_READ_ONLY_REQUEST_OPTIONS,
       );
     },
 
@@ -7629,6 +7638,7 @@ export function createWCodeAgentService(
           ...(params.maxBytes !== undefined ? { maxBytes: params.maxBytes } : {}),
         },
         v4ConversationWorkflowRunNodeResultResultSchema,
+        WORKFLOW_READ_ONLY_REQUEST_OPTIONS,
       );
     },
 

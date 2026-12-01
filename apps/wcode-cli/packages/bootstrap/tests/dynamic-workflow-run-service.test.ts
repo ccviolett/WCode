@@ -5219,7 +5219,7 @@ describe("dynamic workflow run service — replayProgressForSession（冷回放�
     });
   });
 
-  it("排除集：内存里已有的 runId 与注册表在飞的 run 不回放；兄弟会话的 run 不进；上界 8 且最旧优先", async () => {
+  it("排除集：内存里已有的 runId 与注册表在飞的 run 不回放；兄弟会话的 run 不进；活跃与终态分池且最旧优先", async () => {
     const journal = new SweepableJournalStore();
     for (let index = 1; index <= 10; index += 1) {
       preloadRun(journal, {
@@ -5266,12 +5266,14 @@ describe("dynamic workflow run service — replayProgressForSession（冷回放�
     for (const event of replayed) {
       if (order.at(-1) !== event.runId) order.push(event.runId);
     }
-    // 枚举面给最近 8 条（old-3..old-10 与在飞的那条里最近的 8 条），回放最旧优先；
-    // 在飞的与被排除的都不在，兄弟会话的更不在。
+    // Spec 001 AC-003：活跃 run（预算 128）与终态 run（预算 8）分池，在飞的活跃 run 不会再挤占
+    // 终态配额，因此最近 8 条终态是 old-3..old-10；排除 old-10 与在飞的 run 后按最旧优先回放
+    // old-3..old-9，兄弟会话的 run 不会进入。
     expect(order).not.toContain(inFlight);
     expect(order).not.toContain("dwfrun-old-10");
     expect(order).not.toContain("dwfrun-sibling");
     expect(order).toEqual([
+      "dwfrun-old-3",
       "dwfrun-old-4",
       "dwfrun-old-5",
       "dwfrun-old-6",
@@ -5282,6 +5284,89 @@ describe("dynamic workflow run service — replayProgressForSession（冷回放�
 
     expect(await harness.service.cancel(inFlight)).toBe(true);
     await settle(harness, inFlight);
+  });
+
+  it("真实 SQLite journal 状态感知冷回放（AC-003）：长跑活跃 run 不被 10 条终态挤掉，20 条并发活跃 run 全部保留", async () => {
+    const dbDir = await mkdtemp(join(tmpdir(), "wcode-dwf-replay-sqlite-"));
+    const sessionStore = await createSqliteSessionStore({ dbPath: join(dbDir, "session.sqlite") });
+    try {
+      const sqliteJournal = resolveDynamicWorkflowJournalStore(sessionStore as never);
+      expect(sqliteJournal).toBeDefined();
+
+      // 先构造 service（其启动期 reconcileOrphanRuns 会在空库上执行完毕），再写入活跃 + 终态行，
+      // 模拟热库中同时存在活跃 run 与多条终态 run 时的 SQLite 状态感知冷回放。
+      const harness = makeHarness({ journal: sqliteJournal! });
+
+      // 场景 1：1 条最早创建的 running run + 10 条随后 completed 的 run。
+      sqliteJournal!.createRun({
+        runId: "dwfrun-long-active",
+        parentSessionId: HARNESS_PARENT_SESSION,
+        scriptText: TYPED_SCRIPT,
+        caps: { maxConcurrency: 4 },
+        spentTokens: 0,
+        status: "running",
+      });
+      sqliteJournal!.appendEvent("dwfrun-long-active", {
+        type: "run-started",
+        caps: { maxConcurrency: 4 },
+      } as never);
+      for (let index = 1; index <= 10; index += 1) {
+        const runId = `dwfrun-term-${index}`;
+        sqliteJournal!.createRun({
+          runId,
+          parentSessionId: HARNESS_PARENT_SESSION,
+          scriptText: TYPED_SCRIPT,
+          caps: { maxConcurrency: 4 },
+          spentTokens: 0,
+          status: "completed",
+        });
+        sqliteJournal!.appendEvent(runId, {
+          type: "run-started",
+          caps: { maxConcurrency: 4 },
+        } as never);
+        sqliteJournal!.appendEvent(runId, {
+          type: "run-settled",
+          status: "completed",
+        } as never);
+      }
+      // 场景 2：再追加 19 条并发活跃 run（合计 20 条活跃），均不得被旧的 8 条上限截断。
+      for (let index = 1; index <= 19; index += 1) {
+        const runId = `dwfrun-extra-active-${index}`;
+        sqliteJournal!.createRun({
+          runId,
+          parentSessionId: HARNESS_PARENT_SESSION,
+          scriptText: TYPED_SCRIPT,
+          caps: { maxConcurrency: 4 },
+          spentTokens: 0,
+          status: "running",
+        });
+        sqliteJournal!.appendEvent(runId, {
+          type: "run-started",
+          caps: { maxConcurrency: 4 },
+        } as never);
+      }
+
+      const replayed = await harness.service.replayProgressForSession!({
+        excludeRunIds: new Set(),
+      });
+      const order: string[] = [];
+      for (const event of replayed) {
+        if (order.at(-1) !== event.runId) order.push(event.runId);
+      }
+      expect(order[0]).toBe("dwfrun-long-active");
+      expect(order).not.toContain("dwfrun-term-1");
+      expect(order).not.toContain("dwfrun-term-2");
+      for (let index = 3; index <= 10; index += 1) {
+        expect(order).toContain(`dwfrun-term-${index}`);
+      }
+      for (let index = 1; index <= 19; index += 1) {
+        expect(order).toContain(`dwfrun-extra-active-${index}`);
+      }
+      expect(order).toHaveLength(20 + 8);
+    } finally {
+      await sessionStore.close?.();
+      await rm(dbDir, { force: true, recursive: true });
+    }
   });
 
   it("内存 journal（无枚举面）：回放回空", async () => {
@@ -5446,6 +5531,58 @@ describe("dynamic workflow run service — listRunsForSession", () => {
       status: "stopped",
       stopReason: "interrupted",
     });
+  });
+
+  it("AC-009: listRunsForSession 上界提升到 256（支持 100+ 并发 run，超界夹紧到 256）", async () => {
+    const journal = new SweepableJournalStore();
+    for (let index = 1; index <= 270; index += 1) {
+      preloadRun(journal, {
+        runId: `dwfrun-scale-${index}`,
+        parentSessionId: HARNESS_PARENT_SESSION,
+        scriptText: TYPED_SCRIPT,
+        status: "completed",
+      });
+    }
+    const harness = makeHarness({ journal });
+    // 默认 limit 返回 64 条
+    expect((await harness.service.listRunsForSession?.())?.length).toBe(64);
+    // 显式请求 100 条不会被旧的 64 上限截断
+    expect((await harness.service.listRunsForSession?.(100))?.length).toBe(100);
+    // 超过 256 时夹紧到 256
+    expect((await harness.service.listRunsForSession?.(500))?.length).toBe(256);
+  });
+
+  it("AC-014: onTaskStateChanged 按 taskId 推送终态快照并支持取消订阅", async () => {
+    const harness = makeHarness({
+      actorScripts: { "actor#1@1": [{ kind: "submit", result: { text: "pushed" } }] },
+    });
+    const runId = await submitRun(harness, {
+      cwd: TEST_CWD,
+      parentSessionId: HARNESS_PARENT_SESSION,
+      scriptText: TYPED_SCRIPT,
+      trace: traceFor("push-state-change"),
+    });
+    const received: Array<{ taskId: string; status: string } | undefined> = [];
+    const unrelated: unknown[] = [];
+    const unsub = harness.service.onTaskStateChanged(runId, (snapshot) => {
+      received.push(
+        snapshot === undefined ? undefined : { taskId: snapshot.taskId, status: snapshot.status },
+      );
+    });
+    const unsubOther = harness.service.onTaskStateChanged("dwfrun-other", (snapshot) => {
+      unrelated.push(snapshot);
+    });
+    try {
+      await settle(harness, runId);
+      await vi.waitFor(() => {
+        expect(received).toHaveLength(1);
+      });
+      expect(received[0]).toEqual({ taskId: runId, status: "completed" });
+      expect(unrelated).toEqual([]);
+    } finally {
+      unsub();
+      unsubOther();
+    }
   });
 });
 

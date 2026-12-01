@@ -116,6 +116,7 @@ import {
   artifactsOf,
   settleOrAbort,
   snapshotOf,
+  TERMINAL_RUN_STATUSES,
   toSessionSummary,
   type RunRegistryEntry,
 } from "./dynamic-workflow-run-observation.js";
@@ -139,9 +140,50 @@ import {
   type WorkflowEscalationRegistry,
 } from "./workflow-escalation-registry.js";
 
-/** listRunsForSession 的默认/上限条数（枚举面有界，绝不无界扫库）。 */
-const DEFAULT_LIST_RUNS_LIMIT = 16;
-const MAX_LIST_RUNS_LIMIT = 64;
+/** listRunsForSession 的默认/上限条数（覆盖 100+ 并发活跃 run 目录，同时保持有界）。 */
+const DEFAULT_LIST_RUNS_LIMIT = 64;
+const MAX_LIST_RUNS_LIMIT = 256;
+
+type ReplayEnumerableJournal = JournalStorePort & {
+  listRunsForSessionReplay?: (
+    parentSessionId: string,
+    options?: { maxActiveRuns?: number; maxTerminalRuns?: number },
+  ) => DwfRunSessionListItem[];
+};
+
+type FlushableJournal = JournalStorePort & {
+  flushPendingWrites?: () => void;
+};
+
+/**
+ * 在 journal 未实现 `listRunsForSessionReplay` 时（如测试内存替身），
+ * 按状态感知规则从 `listRunsByParentSession`（最近更新在前）裁出最多 `maxActiveRuns` 条活跃 run +
+ * 最近 `maxTerminalRuns` 条终态 run，并按最旧优先输出以匹配 live `reduceWorkflowRunsState`。
+ */
+function selectRunsForReplayFromRecent(
+  recentRows: readonly DwfRunSessionListItem[],
+  limits: { maxActiveRuns: number; maxTerminalRuns: number },
+): DwfRunSessionListItem[] {
+  const selected: Array<{ row: DwfRunSessionListItem; reverseIndex: number }> = [];
+  let activeCount = 0;
+  let terminalCount = 0;
+  for (let index = 0; index < recentRows.length; index += 1) {
+    const row = recentRows[index]!;
+    if (TERMINAL_RUN_STATUSES.has(row.status)) {
+      if (terminalCount >= limits.maxTerminalRuns) continue;
+      terminalCount += 1;
+    } else {
+      if (activeCount >= limits.maxActiveRuns) continue;
+      activeCount += 1;
+    }
+    selected.push({ row, reverseIndex: index });
+  }
+  selected.sort(
+    (left, right) =>
+      left.row.timeCreated - right.row.timeCreated || right.reverseIndex - left.reverseIndex,
+  );
+  return selected.map((entry) => entry.row);
+}
 
 /** actor runtime 工厂的输入。runId 在内，因为会话 id 与 task link 都要 run 作用域。 */
 export interface DynamicWorkflowActorRuntimeInput {
@@ -331,6 +373,14 @@ interface DynamicWorkflowRunService extends DynamicWorkflowRunPort {
    */
   subscribeRunSettled(listener: (notice: DynamicWorkflowRunSettledNotice) => void): () => void;
   /**
+   * 按 runId 订阅任务状态变更推送（供 `BackgroundTaskTracker` 事件驱动收口终态，
+   * 消除 100 并发下每秒 100× 同步 SQLite 轮询；Spec 001 AC-014）。返回退订函数。
+   */
+  onTaskStateChanged(
+    taskId: string,
+    listener: (snapshot: DynamicWorkflowRunSnapshot | undefined) => void,
+  ): () => void;
+  /**
    * 停下本服务拥有的每一个在飞 run 并等它们结算（文件头不变式 7）。**不在 contracts 的
    * {@link DynamicWorkflowRunPort} 上**：它是宿主 App 的生命周期动作，不是引擎与工具层的能力。
    * 幂等——第二次调用返回同一个 promise，不再 abort 任何东西。
@@ -390,7 +440,7 @@ export function createDynamicWorkflowRunService(
     countLiveRuns,
     subscribeRunSettled,
     trackSettlement,
-    close,
+    close: closeLifecycle,
     assertOpen,
     trackOperation,
     noteForeignTerminalRow,
@@ -403,6 +453,74 @@ export function createDynamicWorkflowRunService(
       : { registerResidencyBlockingWork: deps.registerResidencyBlockingWork }),
     runs,
   });
+
+  // 按 runId 索引的任务状态推送监听器：单次订阅 subscribeRunSettled，O(1) 扇出到对应 taskId，
+  // 供 BackgroundTaskTracker 替代每 run 一条 setInterval(1000) SQLite 轮询。
+  const taskStateListeners = new Map<
+    string,
+    Set<(snapshot: DynamicWorkflowRunSnapshot | undefined) => void>
+  >();
+  subscribeRunSettled((notice) => {
+    const listeners = taskStateListeners.get(notice.runId);
+    if (listeners === undefined || listeners.size === 0) return;
+    const snapshot = snapshotOf(
+      notice.runId,
+      runs,
+      deps.journal,
+      escalations.pendingFor(notice.runId),
+      defaultConcurrency(),
+      runHolesOf(notice.runId, runs.get(notice.runId), deps.journal),
+    );
+    for (const listener of Array.from(listeners)) {
+      try {
+        listener(snapshot);
+      } catch (error: unknown) {
+        deps.logger?.warn?.("Dynamic workflow task state listener threw", {
+          errorMessage: error instanceof Error ? error.message : String(error),
+          event: "dynamic_workflow.run.task_state_listener_failed",
+          module: "bootstrap.app",
+          runId: notice.runId,
+        });
+      }
+    }
+  });
+
+  const onTaskStateChanged = (
+    taskId: string,
+    listener: (snapshot: DynamicWorkflowRunSnapshot | undefined) => void,
+  ): (() => void) => {
+    let listeners = taskStateListeners.get(taskId);
+    if (listeners === undefined) {
+      listeners = new Set();
+      taskStateListeners.set(taskId, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      const current = taskStateListeners.get(taskId);
+      if (current === undefined) return;
+      current.delete(listener);
+      if (current.size === 0) {
+        taskStateListeners.delete(taskId);
+      }
+    };
+  };
+
+  // 保持与 closeLifecycle 相同的幂等 Promise 引用（second === first），并在关闭收尾时把
+  // SQLite journal 里的微批量缓冲事件刷盘；若 closeLifecycle 失败则重置引用以允许重试。
+  let closePromise: Promise<void> | undefined;
+  const close = (): Promise<void> => {
+    closePromise ??= closeLifecycle().then(
+      () => {
+        (deps.journal as FlushableJournal).flushPendingWrites?.();
+      },
+      (error: unknown) => {
+        (deps.journal as FlushableJournal).flushPendingWrites?.();
+        closePromise = undefined;
+        throw error;
+      },
+    );
+    return closePromise;
+  };
 
   // 两条入口（submit / resume）的实现体在 dynamic-workflow-run-submit.ts：它们只借用这里的
   // 注册表、停驻表、caps 与结算簿记，经 ctx 显式递过去，本文件不再复制那两段。
@@ -418,6 +536,7 @@ export function createDynamicWorkflowRunService(
   return {
     countLiveRuns,
     subscribeRunSettled,
+    onTaskStateChanged,
     close,
 
     // 三条入口的关闭门。`async` 只为把这个接线错误变成 rejection 而不是同步抛；门与随后的
@@ -496,14 +615,31 @@ export function createDynamicWorkflowRunService(
     async replayProgressForSession(input: {
       excludeRunIds: ReadonlySet<string>;
     }): Promise<DynamicWorkflowRunProgressPayload[]> {
-      if (!supportsRunEnumeration(deps.journal)) return [];
+      const replayJournal = deps.journal as ReplayEnumerableJournal;
+      const hasReplayQuery = typeof replayJournal.listRunsForSessionReplay === "function";
+      if (!hasReplayQuery && !supportsRunEnumeration(deps.journal)) return [];
+      const maxActiveRuns = WORKFLOW_RUNS_LIMITS.maxActiveRuns;
+      const maxTerminalRuns = WORKFLOW_RUNS_LIMITS.maxTerminalRuns;
       let rows: DwfRunSessionListItem[];
       try {
-        // 上界与投影的淘汰同一个常量：冷态 = 一个长寿进程此刻会持有的状态。
-        rows = deps.journal.listRunsByParentSession(
-          deps.parentSessionId,
-          WORKFLOW_RUNS_LIMITS.maxRuns,
-        );
+        // 状态感知冷回放（Spec 001 AC-003）：全部活跃 run（<= maxActiveRuns）+ 最新 maxTerminalRuns 个终态 run，
+        // 均按最旧优先返回，保证冷回放归约出的保留集合与 live reduceWorkflowRunsState 完全同构（cold === live）。
+        rows = hasReplayQuery
+          ? replayJournal.listRunsForSessionReplay!(deps.parentSessionId, {
+              maxActiveRuns,
+              maxTerminalRuns,
+            })
+          : selectRunsForReplayFromRecent(
+              (
+                deps.journal as JournalStorePort & {
+                  listRunsByParentSession(
+                    parentSessionId: string,
+                    limit: number,
+                  ): DwfRunSessionListItem[];
+                }
+              ).listRunsByParentSession(deps.parentSessionId, maxActiveRuns + maxTerminalRuns),
+              { maxActiveRuns, maxTerminalRuns },
+            );
       } catch (error) {
         deps.logger?.warn?.("Dynamic workflow run replay enumeration failed", {
           errorMessage: error instanceof Error ? error.message : String(error),
@@ -513,8 +649,7 @@ export function createDynamicWorkflowRunService(
         return [];
       }
       const payloads: DynamicWorkflowRunProgressPayload[] = [];
-      // 枚举面最近更新在前；回放要最旧优先，reducer 的淘汰才与 live 时的到达顺序同形。
-      for (const row of [...rows].reverse()) {
+      for (const row of rows) {
         // 调用方内存里已有事件的 run（本进程跑过）与注册表在飞的 run 都不回放：
         // 它们的事件全在内存 store 里，再喂一遍只会让 run-started 把相位打回起点。
         if (input.excludeRunIds.has(row.runId) || runs.has(row.runId)) continue;

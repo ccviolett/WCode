@@ -38,6 +38,17 @@ const SESSION_LIFECYCLE_CONCURRENT_METHODS = new Set<string>([
   wcodeProtocolMethods.sessionLifecycleStop,
   wcodeProtocolMethods.sessionLifecycleRestart,
 ]);
+// 7 个只读工作流查询无状态且幂等；留在全局串行队列 this.processing 会被长请求堵住，
+// 也会让高并发目录/日志/产物查询反向拖慢主会话控制面并触发队首阻塞。
+const WORKFLOW_READ_CONCURRENT_METHODS = new Set<string>([
+  V4_METHODS.conversationWorkflowRuns,
+  V4_METHODS.conversationWorkflowRunEvents,
+  V4_METHODS.conversationWorkflowRunArtifacts,
+  V4_METHODS.conversationWorkflowRunArtifactData,
+  V4_METHODS.conversationWorkflowRunArtifactRead,
+  V4_METHODS.conversationWorkflowRunWorkspace,
+  V4_METHODS.conversationWorkflowRunNodeResult,
+]);
 // 插件读请求收到即处理，不排在安装/更新之后。describe 写 manifest 的分支自带 storage lock；
 // list/overview 是同步 handler，执行中不让出事件循环，seed 只在内容变化时写盘，
 // 不会与安装跨 await 的读改写交错。
@@ -92,7 +103,10 @@ interface WCodeProtocolNdjsonConnectionOptions {
 export class WCodeProtocolNdjsonConnection {
   private buffer = "";
   private processing: Promise<void> = Promise.resolve();
+  /** `v4/connection/flow` 独立于普通串行队列执行，同时保住 saturated/drained/closed 的相对顺序。 */
+  private connectionFlowProcessing: Promise<void> = Promise.resolve();
   private readonly presentationReads = new Set<Promise<void>>();
+  private readonly concurrentReads = new Set<Promise<void>>();
   private lastQueuedMessageStarted: Promise<void> = Promise.resolve();
   private readonly closedPromise: Promise<void>;
   private resolveClosed!: () => void;
@@ -166,7 +180,12 @@ export class WCodeProtocolNdjsonConnection {
     this.notifyTransportClosed(new Error("WCode Protocol client connection closed"));
     // EOF 保留短请求半关闭响应，但挂起 handler 不能让进程永久保活。
     this.drainTimer = setTimeout(() => this.finish(), PROTOCOL_EOF_DRAIN_MS);
-    void Promise.all([this.processing, ...this.presentationReads]).then(
+    void Promise.all([
+      this.processing,
+      this.connectionFlowProcessing,
+      ...this.presentationReads,
+      ...this.concurrentReads,
+    ]).then(
       () => this.finish(),
       (error: Error) => this.fail(error),
     );
@@ -240,6 +259,32 @@ export class WCodeProtocolNdjsonConnection {
       void this.handleMessage(message).catch((error: unknown) => {
         this.fail(error instanceof Error ? error : new Error(String(error)));
       });
+      return;
+    }
+    if ("id" in message && "method" in message && message.method === V4_METHODS.connectionFlow) {
+      // 背压控制信号必须越过普通串行队列及时送达 gateway，同时按到达顺序串行，
+      // 防止 saturated 与 drained 乱序反转连接暂停态。
+      this.connectionFlowProcessing = this.connectionFlowProcessing
+        .then(() => this.handleMessage(message))
+        .catch((error: unknown) => {
+          this.fail(error instanceof Error ? error : new Error(String(error)));
+        });
+      return;
+    }
+    if (
+      "id" in message &&
+      "method" in message &&
+      WORKFLOW_READ_CONCURRENT_METHODS.has(message.method)
+    ) {
+      const reading = this.handleMessage(message);
+      this.concurrentReads.add(reading);
+      void reading.then(
+        () => this.concurrentReads.delete(reading),
+        (error: unknown) => {
+          this.concurrentReads.delete(reading);
+          this.fail(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
       return;
     }
     if (

@@ -17,9 +17,14 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it } from "vitest";
 import { build } from "esbuild";
-import type { renderChildEntry as renderChildEntryType } from "../src/child-source.js";
+import { CELL_STREAMS_BOOTSTRAP } from "../src/child-cell-streams.js";
+import type {
+  renderChildEntry as renderChildEntryType,
+  renderWorkerEntry as renderWorkerEntryType,
+} from "../src/child-source.js";
 
 const ENTRY = new URL("../src/child-source.ts", import.meta.url);
 
@@ -35,8 +40,11 @@ async function tempRoot(prefix: string): Promise<string> {
   return root;
 }
 
-/** 打包 child-source.ts 并取出打包产物里的 renderChildEntry（不是源码形态的那一份）。 */
-async function bundledRenderChildEntry(minify: boolean): Promise<typeof renderChildEntryType> {
+/** 打包 child-source.ts 并取出打包产物里的 renderChildEntry / renderWorkerEntry（不是源码形态的那一份）。 */
+async function bundledRenderers(minify: boolean): Promise<{
+  renderChildEntry: typeof renderChildEntryType;
+  renderWorkerEntry: typeof renderWorkerEntryType;
+}> {
   const root = await tempRoot("dwf-child-bundle-");
   const outfile = join(root, "child-source.mjs");
   await build({
@@ -50,10 +58,57 @@ async function bundledRenderChildEntry(minify: boolean): Promise<typeof renderCh
     platform: "node",
     target: "node22",
   });
-  const module = (await import(pathToFileURL(outfile).href)) as {
+  return (await import(pathToFileURL(outfile).href)) as {
     renderChildEntry: typeof renderChildEntryType;
+    renderWorkerEntry: typeof renderWorkerEntryType;
   };
-  return module.renderChildEntry;
+}
+
+async function bundledRenderChildEntry(minify: boolean): Promise<typeof renderChildEntryType> {
+  return (await bundledRenderers(minify)).renderChildEntry;
+}
+
+/** 用打包后的 renderWorkerEntry 真起一个 eval:true worker_thread 并收集出站 NDJSON 消息。 */
+async function runBundledWorker(
+  renderWorker: typeof renderWorkerEntryType,
+  payload: { lowered: string; args?: Record<string, unknown> },
+): Promise<unknown[]> {
+  return new Promise<unknown[]>((resolve, reject) => {
+    const worker = new Worker(renderWorker(), {
+      eval: true,
+      execArgv: [],
+      workerData: {
+        payload: { ...payload, run: { id: "run" }, maxOldSpaceSizeMb: 256 },
+        streamsBootstrap: CELL_STREAMS_BOOTSTRAP,
+      },
+      resourceLimits: { maxOldGenerationSizeMb: 256 },
+      stdout: true,
+      stderr: true,
+    });
+    const out: unknown[] = [];
+    let stderr = "";
+    worker.stdout?.resume();
+    worker.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    worker.on("message", (raw: unknown) => {
+      for (const line of String(raw).split(/\r?\n/)) {
+        if (line.trim().length > 0) out.push(JSON.parse(line) as unknown);
+      }
+    });
+    worker.on("error", reject);
+    worker.on("exit", (code) => {
+      if (stderr !== "") {
+        reject(new Error(`worker stderr: ${stderr}`));
+        return;
+      }
+      if (code !== 0) {
+        reject(new Error(`worker exit code ${code}`));
+        return;
+      }
+      resolve(out);
+    });
+  });
 }
 
 /** 按 harness 缺省策略写入口文件、真跑一次子进程，返回它写回的 NDJSON 行。 */
@@ -165,6 +220,19 @@ describe.each([
           ],
         },
       },
+    ]);
+  });
+
+  it("runs renderWorkerEntry in an eval worker_thread with zero disk writes", async () => {
+    const { renderWorkerEntry } = await bundledRenderers(minify);
+    const lines = await runBundledWorker(renderWorkerEntry, {
+      args: { n: 21 },
+      lowered: '__host.log("from worker");\nreturn __host.args.n * 2;',
+    });
+
+    expect(lines).toEqual([
+      { kind: "event", type: "log", message: "from worker" },
+      { kind: "complete", ok: true, value: 42 },
     ]);
   });
 });

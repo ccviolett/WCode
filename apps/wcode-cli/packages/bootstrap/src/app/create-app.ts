@@ -107,7 +107,10 @@ import { getWorkflowConcurrencyGovernor } from "./workflow-concurrency-governor.
 import { createDynamicWorkflowSnippetService } from "./dynamic-workflow-snippet-service.js";
 import { createModelCatalogPort } from "./model-catalog-port.js";
 import { createDynamicWorkflowRunProgressSink } from "./dynamic-workflow-run-progress-sink.js";
-import { createScriptWorkflowAgentRuntime } from "./script-workflow-child-runtime.js";
+import {
+  createScriptWorkflowAgentRuntime,
+  createSharedWorkflowChildWorkspacePorts,
+} from "./script-workflow-child-runtime.js";
 import { workflowActorModelPolicy } from "./workflow-actor-model.js";
 import {
   workflowActorInteractionDescription,
@@ -806,12 +809,23 @@ export async function createWCodeApp(options: WCodeAppOptions): Promise<WCodeApp
     // runtime 与 expert workflow facade 都**共享**父会话这一份 factory——Registry 视图更新后
     // 新建的 Model 才看得到，child 不各自冻结一份。
     const modelFactory = providerModelRuntime.modelFactory;
+    // 父会话构造一份基础 contextSourcePort，并为本会话所有 workflow_child 共享一份 30s TTL + single-flight
+    // 的只读工作区上下文/技能缓存端口，避免 20~100 并发子代理重复拉起 git 子进程与磁盘技能扫描（Spec 001 AC-005）。
+    const baseContextSourcePort =
+      options.contextSourcePort ?? createNodeContextSourceAdapter({ env: options.env });
+    const sharedWorkflowChildWorkspacePorts = createSharedWorkflowChildWorkspacePorts({
+      appOptions: options,
+      baseContextSourcePort,
+      configResult,
+      pluginSkillRoots: pluginOutcome.skillRoots,
+    });
     const scriptWorkflowFacade = createScriptWorkflowBridge({
       agentTelemetry: modelTelemetry.agentExecution,
       appOptions: options,
       appVersion,
       artifactStore,
       configResult,
+      contextSourcePort: sharedWorkflowChildWorkspacePorts.contextSourcePort,
       fileSystemPort,
       httpClientPort,
       imageProcessorPort,
@@ -825,6 +839,9 @@ export async function createWCodeApp(options: WCodeAppOptions): Promise<WCodeApp
       runtimeConfig,
       sessionId,
       sessionStore,
+      ...(sharedWorkflowChildWorkspacePorts.skillPort
+        ? { skillPort: sharedWorkflowChildWorkspacePorts.skillPort }
+        : {}),
       storageRoot,
       traceContext,
       workingDirectory,
@@ -891,6 +908,7 @@ export async function createWCodeApp(options: WCodeAppOptions): Promise<WCodeApp
                   appVersion,
                   artifactStore,
                   configResult,
+                  contextSourcePort: sharedWorkflowChildWorkspacePorts.contextSourcePort,
                   fileSystemPort,
                   httpClientPort,
                   imageProcessorPort,
@@ -904,6 +922,9 @@ export async function createWCodeApp(options: WCodeAppOptions): Promise<WCodeApp
                   runtimeConfig,
                   sessionId,
                   sessionStore,
+                  ...(sharedWorkflowChildWorkspacePorts.skillPort
+                    ? { skillPort: sharedWorkflowChildWorkspacePorts.skillPort }
+                    : {}),
                   storageRoot,
                   workingDirectory,
                 },
@@ -1055,8 +1076,7 @@ export async function createWCodeApp(options: WCodeAppOptions): Promise<WCodeApp
       imageProcessorPort,
       pdfDocumentPort,
       artifactStore,
-      contextSourcePort:
-        options.contextSourcePort ?? createNodeContextSourceAdapter({ env: options.env }),
+      contextSourcePort: baseContextSourcePort,
       // 会话的 skill 端口读进程级实时目录：插件启停、新建删除 skill 在下一次普通请求生效。
       skillPort:
         configResult.config.features.skill && configResult.config.skills.enabled

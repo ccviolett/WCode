@@ -9,7 +9,7 @@
  * 键，所以「没读」与「读到 NULL」在行上同形，解码器不必知道这次读选了哪些列。
  */
 
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type {
   ActorRecord,
   GetNodeOptions,
@@ -24,10 +24,94 @@ import {
   decodeActor,
   decodeEvent,
   decodeNode,
+  decodeRunSessionListItem,
   type DwfActorRow,
   type DwfEventRow,
   type DwfNodeRow,
+  type DwfRunSessionListItem,
+  type DwfRunSessionRow,
 } from "./dwf-journal-codecs.js";
+
+/** 冷回放查询的状态感知上界：全部活跃 run（至多 maxActiveRuns）+ 最新 maxTerminalRuns 个终态 run。 */
+export interface DwfReplayRunsOptions {
+  maxActiveRuns?: number;
+  maxTerminalRuns?: number;
+}
+
+export const DEFAULT_REPLAY_MAX_ACTIVE_RUNS = 128;
+export const DEFAULT_REPLAY_MAX_TERMINAL_RUNS = 8;
+
+const LIST_RUNS_FOR_SESSION_REPLAY_SQL = `
+with active as (
+  select
+    rowid as _ord,
+    id, parent_session_id, cwd, name, script_text, script_hash, tool_call_id,
+    args_json, resumed_from, caps_max_concurrency,
+    spent_tokens, status, failure_json, time_created, time_updated
+  from dwf_run
+  where parent_session_id = ?
+    and status in ('pending', 'running')
+  order by time_created desc, rowid desc
+  limit ?
+),
+terminal as (
+  select
+    rowid as _ord,
+    id, parent_session_id, cwd, name, script_text, script_hash, tool_call_id,
+    args_json, resumed_from, caps_max_concurrency,
+    spent_tokens, status, failure_json, time_created, time_updated
+  from dwf_run
+  where parent_session_id = ?
+    and status not in ('pending', 'running')
+  order by time_updated desc, rowid desc
+  limit ?
+)
+select
+  id, parent_session_id, cwd, name, script_text, script_hash, tool_call_id,
+  args_json, resumed_from, caps_max_concurrency,
+  spent_tokens, status, failure_json, time_created, time_updated
+from (
+  select * from active
+  union all
+  select * from terminal
+)
+order by time_created asc, _ord asc
+`;
+
+/**
+ * 状态感知的冷回放 run 查询（Spec 001 AC-003，保证 `cold === live`）：
+ *   - 永不被终态 run 挤掉：全部非终态（`pending` / `running`，按创建时间最新至多 `maxActiveRuns` 条）单独取；
+ *   - 终态 run 按最近更新取最新 `maxTerminalRuns` 条；
+ *   - 合并后按 `time_created ASC, rowid ASC`（最旧优先）输出，让 `replayProgressForSession` 逐 run 回放的
+ *     插入与淘汰集合与 live `reduceWorkflowRunsState` 同构。
+ *   - 窄投影：包含 `failure_json`，刻意不含无界的 `result_json`。
+ */
+export function listRunsForSessionReplay(
+  db: DatabaseSync,
+  parentSessionId: string,
+  options: DwfReplayRunsOptions = {},
+  prepare?: (sql: string) => StatementSync,
+): DwfRunSessionListItem[] {
+  const maxActiveRuns = Math.max(
+    0,
+    Math.floor(options.maxActiveRuns ?? DEFAULT_REPLAY_MAX_ACTIVE_RUNS),
+  );
+  const maxTerminalRuns = Math.max(
+    0,
+    Math.floor(options.maxTerminalRuns ?? DEFAULT_REPLAY_MAX_TERMINAL_RUNS),
+  );
+  if (maxActiveRuns === 0 && maxTerminalRuns === 0) return [];
+  const statement = prepare
+    ? prepare(LIST_RUNS_FOR_SESSION_REPLAY_SQL)
+    : db.prepare(LIST_RUNS_FOR_SESSION_REPLAY_SQL);
+  const rows = statement.all(
+    parentSessionId,
+    maxActiveRuns,
+    parentSessionId,
+    maxTerminalRuns,
+  ) as unknown as DwfRunSessionRow[];
+  return rows.map(decodeRunSessionListItem);
+}
 
 /** SQLite 的「不限」写法：缺省与显式 limit 共用同一条语句形状。 */
 const UNBOUNDED = -1;

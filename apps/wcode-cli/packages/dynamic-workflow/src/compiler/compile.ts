@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import ts from "typescript";
 import { FACADE_DTS, FACADE_FILE_NAME } from "../facade/dts.js";
 import { TS_LIBS } from "./libs.generated.js";
@@ -86,6 +87,124 @@ export interface CreateWorkflowProgramOptions {
   facadeDts?: string;
 }
 
+// 静态标准库与默认 facade 文本在进程生命周期内恒定不变，模块级预建查找表与只读 SourceFile 缓存：
+// 避免每次 createWorkflowProgram 都重新解析 57 份 TS_LIBS 与 FACADE_DTS（且不拷贝 Map）。
+const STATIC_LIB_TEXTS = new Map<string, string>(Object.entries(TS_LIBS));
+const STATIC_LIB_SOURCE_FILES = new Map<string, ts.SourceFile>();
+const FACADE_SOURCE_FILES = new Map<string, ts.SourceFile>();
+const FACADE_SOURCE_FILE_CACHE_MAX = 8;
+
+// 内容寻址 Program LRU：桥接同一脚本在 analyze / compileOnce / resume / fill 之间的重复建 Program；
+// 与上层 64 槽编译产物 LRU 对齐，确保已缓存脚本在所有阶段均 O(1) 命中且绝不重建 ts.Program。
+export const WORKFLOW_PROGRAM_CACHE_MAX = 64;
+const WORKFLOW_PROGRAM_CACHE = new Map<string, WorkflowProgram>();
+const DEFAULT_FACADE_HASH = createHash("sha256").update(FACADE_DTS, "utf8").digest("hex");
+
+let staticLibParseCount = 0;
+let facadeParseCount = 0;
+let programCacheHits = 0;
+let programCacheMisses = 0;
+
+/** 供回归测试与性能观测读取的编译器缓存计数快照。 */
+export interface WorkflowCompilerCacheStats {
+  facadeParseCount: number;
+  facadeSourceFileCount: number;
+  programCacheHits: number;
+  programCacheMisses: number;
+  programCacheSize: number;
+  staticLibParseCount: number;
+  staticLibSourceFileCount: number;
+}
+
+/** 计算 workflow 脚本与 facade/扩展选项的内容寻址 SHA-256 键。 */
+export function hashWorkflowCompileKey(
+  scriptText: string,
+  facadeDts: string = FACADE_DTS,
+  extraKey?: string,
+): string {
+  const facadeHash =
+    facadeDts === FACADE_DTS
+      ? DEFAULT_FACADE_HASH
+      : createHash("sha256").update(facadeDts, "utf8").digest("hex");
+  const hash = createHash("sha256");
+  hash.update(scriptText, "utf8");
+  hash.update("\0");
+  hash.update(facadeHash, "utf8");
+  if (extraKey !== undefined && extraKey.length > 0) {
+    hash.update("\0");
+    hash.update(extraKey, "utf8");
+  }
+  return hash.digest("hex");
+}
+
+/** 返回编译器内部 SourceFile / Program 缓存统计，用于测试断言与基准测量。 */
+export function getWorkflowCompilerCacheStats(): WorkflowCompilerCacheStats {
+  return {
+    facadeParseCount,
+    facadeSourceFileCount: FACADE_SOURCE_FILES.size,
+    programCacheHits,
+    programCacheMisses,
+    programCacheSize: WORKFLOW_PROGRAM_CACHE.size,
+    staticLibParseCount,
+    staticLibSourceFileCount: STATIC_LIB_SOURCE_FILES.size,
+  };
+}
+
+/** 清空编译缓存（默认仅清 Program LRU，测试可显式重置静态库缓存与计数器）。 */
+export function clearWorkflowCompileCaches(options?: { includeStaticLibs?: boolean }): void {
+  WORKFLOW_PROGRAM_CACHE.clear();
+  programCacheHits = 0;
+  programCacheMisses = 0;
+  if (options?.includeStaticLibs === true) {
+    STATIC_LIB_SOURCE_FILES.clear();
+    FACADE_SOURCE_FILES.clear();
+    staticLibParseCount = 0;
+    facadeParseCount = 0;
+  }
+}
+
+function getOrCreateStaticLibSourceFile(
+  fileName: string,
+  languageVersionOrOptions: ts.ScriptTarget | ts.CreateSourceFileOptions,
+): ts.SourceFile | undefined {
+  const cached = STATIC_LIB_SOURCE_FILES.get(fileName);
+  if (cached !== undefined) return cached;
+  const text = STATIC_LIB_TEXTS.get(fileName);
+  if (text === undefined) return undefined;
+  const sourceFile = ts.createSourceFile(fileName, text, languageVersionOrOptions, true);
+  STATIC_LIB_SOURCE_FILES.set(fileName, sourceFile);
+  staticLibParseCount += 1;
+  return sourceFile;
+}
+
+function getOrCreateFacadeSourceFile(
+  facadeDts: string,
+  languageVersionOrOptions: ts.ScriptTarget | ts.CreateSourceFileOptions,
+): ts.SourceFile {
+  const cached = FACADE_SOURCE_FILES.get(facadeDts);
+  if (cached !== undefined) {
+    // 刷新 LRU 位置（默认与 snippet facade 常驻前排）。
+    if (FACADE_SOURCE_FILES.size > 1) {
+      FACADE_SOURCE_FILES.delete(facadeDts);
+      FACADE_SOURCE_FILES.set(facadeDts, cached);
+    }
+    return cached;
+  }
+  const sourceFile = ts.createSourceFile(
+    FACADE_FILE_NAME,
+    facadeDts,
+    languageVersionOrOptions,
+    true,
+  );
+  if (FACADE_SOURCE_FILES.size >= FACADE_SOURCE_FILE_CACHE_MAX) {
+    const oldest = FACADE_SOURCE_FILES.keys().next().value;
+    if (oldest !== undefined) FACADE_SOURCE_FILES.delete(oldest);
+  }
+  FACADE_SOURCE_FILES.set(facadeDts, sourceFile);
+  facadeParseCount += 1;
+  return sourceFile;
+}
+
 /**
  * Build the typed program for a workflow script: the wrapped script + facade
  * `.d.ts` + embedded stdlib, compiled in the virtual host. This is the shared
@@ -96,8 +215,19 @@ export function createWorkflowProgram(
   scriptText: string,
   options?: CreateWorkflowProgramOptions,
 ): WorkflowProgram {
+  const facadeDts = options?.facadeDts ?? FACADE_DTS;
+  const cacheKey = hashWorkflowCompileKey(scriptText, facadeDts);
+  const cached = WORKFLOW_PROGRAM_CACHE.get(cacheKey);
+  if (cached !== undefined) {
+    WORKFLOW_PROGRAM_CACHE.delete(cacheKey);
+    WORKFLOW_PROGRAM_CACHE.set(cacheKey, cached);
+    programCacheHits += 1;
+    return cached;
+  }
+  programCacheMisses += 1;
+
   const wrapped = `${SCRIPT_PRELUDE}${scriptText}${SCRIPT_EPILOGUE}`;
-  const host = createVirtualHost(wrapped, options?.facadeDts ?? FACADE_DTS);
+  const host = createVirtualHost(wrapped, facadeDts);
   const program = ts.createProgram({
     host,
     options: COMPILER_OPTIONS,
@@ -111,7 +241,13 @@ export function createWorkflowProgram(
     const { character, line } = scriptFile.getLineAndCharacterOfPosition(pos);
     return { column: character + 1, line: Math.max(1, line - PRELUDE_LINES + 1) };
   };
-  return { program, scriptFile, toScriptLoc };
+  const workflow: WorkflowProgram = { program, scriptFile, toScriptLoc };
+  if (WORKFLOW_PROGRAM_CACHE.size >= WORKFLOW_PROGRAM_CACHE_MAX) {
+    const oldest = WORKFLOW_PROGRAM_CACHE.keys().next().value;
+    if (oldest !== undefined) WORKFLOW_PROGRAM_CACHE.delete(oldest);
+  }
+  WORKFLOW_PROGRAM_CACHE.set(cacheKey, workflow);
+  return workflow;
 }
 
 /** Collect and script-position the program's syntactic + semantic diagnostics. */
@@ -134,26 +270,30 @@ export function compileWorkflowScript(scriptText: string): CompileResult {
 
 // Fully virtual compiler host: every file the program can see — the wrapped
 // script, the facade, and the embedded TS stdlib closure (TS_LIBS) — is served
-// from an in-memory Map. Nothing touches disk, so the bundled/SEA CLI (no
-// node_modules) behaves identically to dev: a missing lib fails package tests
-// too, instead of only breaking in the bundle.
+// from in-memory caches. Static stdlib & facade SourceFiles are parsed once at
+// module level and reused safely across programs (COMPILER_OPTIONS is immutable,
+// while workflow-script.ts is always parsed fresh per Program). Nothing touches
+// disk, so the bundled/SEA CLI (no node_modules) behaves identically to dev.
 function createVirtualHost(wrappedScript: string, facadeDts: string): ts.CompilerHost {
-  const virtualFiles = new Map<string, string>([
-    [SCRIPT_FILE_NAME, wrappedScript],
-    [FACADE_FILE_NAME, facadeDts],
-    ...Object.entries(TS_LIBS),
-  ]);
-  const sourceFileCache = new Map<string, ts.SourceFile>();
+  let scriptSourceFile: ts.SourceFile | undefined;
 
   return {
     getSourceFile: (fileName, languageVersionOrOptions) => {
-      const cached = sourceFileCache.get(fileName);
-      if (cached !== undefined) return cached;
-      const text = virtualFiles.get(fileName);
-      if (text === undefined) return undefined;
-      const sourceFile = ts.createSourceFile(fileName, text, languageVersionOrOptions, true);
-      sourceFileCache.set(fileName, sourceFile);
-      return sourceFile;
+      if (fileName === SCRIPT_FILE_NAME) {
+        if (scriptSourceFile === undefined) {
+          scriptSourceFile = ts.createSourceFile(
+            SCRIPT_FILE_NAME,
+            wrappedScript,
+            languageVersionOrOptions,
+            true,
+          );
+        }
+        return scriptSourceFile;
+      }
+      if (fileName === FACADE_FILE_NAME) {
+        return getOrCreateFacadeSourceFile(facadeDts, languageVersionOrOptions);
+      }
+      return getOrCreateStaticLibSourceFile(fileName, languageVersionOrOptions);
     },
     getDefaultLibFileName: (options) => ts.getDefaultLibFileName(options),
     writeFile: () => {
@@ -163,8 +303,15 @@ function createVirtualHost(wrappedScript: string, facadeDts: string): ts.Compile
     getCanonicalFileName: (fileName) => fileName,
     useCaseSensitiveFileNames: () => true,
     getNewLine: () => "\n",
-    fileExists: (fileName) => virtualFiles.has(fileName),
-    readFile: (fileName) => virtualFiles.get(fileName),
+    fileExists: (fileName) =>
+      fileName === SCRIPT_FILE_NAME ||
+      fileName === FACADE_FILE_NAME ||
+      STATIC_LIB_TEXTS.has(fileName),
+    readFile: (fileName) => {
+      if (fileName === SCRIPT_FILE_NAME) return wrappedScript;
+      if (fileName === FACADE_FILE_NAME) return facadeDts;
+      return STATIC_LIB_TEXTS.get(fileName);
+    },
   };
 }
 

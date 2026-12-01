@@ -1,14 +1,25 @@
-import { memo, useEffect, useMemo } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { HourglassIcon } from "lucide-react";
+import { WORKFLOW_RUN_EVENTS_PAGE_LIMITS } from "@wcode/shared/wcode-protocol-v4";
 import type { MessageFileLinkTarget } from "@/components/ai-elements/message.js";
 import { useWCodeIntl } from "@/i18n/IntlProvider.js";
 import type { CodeViewerSource } from "@/lib/codeViewer.js";
 import type { WorkflowActorSessionSidePaneTab } from "@/lib/workspaceSidePane.js";
-import { workflowActorStartState } from "@/app-shell/workflowRunPanel.js";
+import {
+  createWorkflowActorSessionJournalScanner,
+  workflowActorStartState,
+} from "@/app-shell/workflowRunPanel.js";
+import { logger } from "@/logger.js";
 import type { PaneWorkspaceScope } from "@/v4/paneLayoutStore.js";
 import { SessionPane } from "@/v4/SessionPane.js";
-import { useConversationProjection } from "@/v4/useConversationProjection.js";
+import {
+  useConversationProjectionSelector,
+  useWorkflowRunByRunId,
+} from "@/v4/useConversationProjection.js";
 import { useV4Conversation, V4PaneConversationProvider } from "@/v4/V4ConversationContext.js";
+
+/** journal 回查上限：最多翻 20 页（10,000 条事件），防止异常超大 run 无限翻页。 */
+const MAX_JOURNAL_RECOVERY_PAGES = 20;
 
 interface WorkflowActorSessionSidePaneProps {
   tab: WorkflowActorSessionSidePaneTab;
@@ -19,24 +30,31 @@ interface WorkflowActorSessionSidePaneProps {
 }
 
 /**
- * 未启动占位。从卡上一枚还没启动的药丸点开的 tab 落地就是它。
+ * 未启动 / 排队等待槽位占位。从卡上一枚还没启动或尚在 `queued` 的药丸点开的 tab 落地就是它。
  *
- * 措辞只说「还没开始」并交代它会自己出现——这是实话（门读实时投影），也避免用户去点
+ * 措辞只说实话并交代它会自己出现（门读实时投影 + 淘汰后 journal 兜底），也避免用户去点
  * 一个并不存在的重试。状态不靠颜色单独表达：图标 + 标题 + 正文都在说同一件事。
  */
-function WorkflowActorNotStarted() {
+function WorkflowActorNotStarted({ queued = false }: { queued?: boolean }) {
   const { intl } = useWCodeIntl();
+  const titleId = queued
+    ? "chat.toolCall.workflow.run.actor.queued.title"
+    : "chat.toolCall.workflow.run.actor.notStarted.title";
+  const bodyId = queued
+    ? "chat.toolCall.workflow.run.actor.queued.body"
+    : "chat.toolCall.workflow.run.actor.notStarted.body";
   return (
     <div
       className="flex h-full flex-col items-center justify-center px-6 text-center"
       data-testid="workflow-actor-not-started"
+      data-workflow-actor-waiting={queued ? "queued" : undefined}
     >
       <HourglassIcon className="size-8 text-foreground-subtlest" />
       <p className="mt-3 text-ui-base font-medium text-foreground">
-        {intl.formatMessage({ id: "chat.toolCall.workflow.run.actor.notStarted.title" })}
+        {intl.formatMessage({ id: titleId })}
       </p>
       <p className="mt-1 text-ui-base text-foreground-subtle">
-        {intl.formatMessage({ id: "chat.toolCall.workflow.run.actor.notStarted.body" })}
+        {intl.formatMessage({ id: bodyId })}
       </p>
     </div>
   );
@@ -60,7 +78,7 @@ const WorkflowActorSessionContent = memo(function WorkflowActorSessionContent({
   onOpenCodeViewer,
   onOpenFileLink,
 }: WorkflowActorSessionSidePaneProps) {
-  const { layer } = useV4Conversation();
+  const { layer, workflowRunEvents } = useV4Conversation();
 
   // 父会话租约走**渲染期同步建连**（`useMemo`，同 `ReadyV4PaneConversationProvider`），
   // 不是 `WorkflowRunSidePane` 的 `useEffect` + `setLease`。区别是要紧的：effect 版的**首帧**
@@ -71,23 +89,127 @@ const WorkflowActorSessionContent = memo(function WorkflowActorSessionContent({
   const lease = useMemo(() => layer.acquire(tab.parentSessionId), [layer, tab.parentSessionId]);
   useEffect(() => () => lease.release(), [lease]);
 
-  const snapshot = useConversationProjection(lease).snapshot;
-  const gate = useMemo(
-    () =>
-      workflowActorStartState(snapshot?.workflowRuns?.runs, {
-        runId: tab.runId,
-        siteId: tab.siteId,
-        ordinal: tab.ordinal,
-        ...(tab.actorSessionId === undefined ? {} : { actorSessionId: tab.actorSessionId }),
-      }),
-    [snapshot?.workflowRuns, tab.actorSessionId, tab.ordinal, tab.runId, tab.siteId],
+  // 按 runId 精确订阅（AC-006）：其他 99 条 run 更新不会触发当前 actor 面板重渲染。
+  const hasSnapshot = useConversationProjectionSelector(
+    lease.store,
+    (state) => state.snapshot !== null,
   );
+  const run = useWorkflowRunByRunId(lease.store, tab.runId);
+
+  const slotKey = `${tab.parentSessionId}\0${tab.runId}\0${tab.siteId}\0${tab.ordinal}`;
+  // 记住实时投影或 journal 恢复出的 sessionId（AC-003）：
+  // 即使该 tab 在 queued 期打开、且 run 稍后完结被移出实时投影，已发现的 sessionId 也不会丢失而退回「尚未启动」。
+  const [resolvedSession, setResolvedSession] = useState<{
+    key: string;
+    sessionId: string;
+  } | null>(null);
+  const rememberedSessionId =
+    resolvedSession?.key === slotKey ? resolvedSession.sessionId : undefined;
+
+  const gate = useMemo(() => {
+    const effectiveActorSessionId = tab.actorSessionId ?? rememberedSessionId;
+    return workflowActorStartState(run ? [run] : undefined, {
+      runId: tab.runId,
+      siteId: tab.siteId,
+      ordinal: tab.ordinal,
+      ...(effectiveActorSessionId === undefined ? {} : { actorSessionId: effectiveActorSessionId }),
+    });
+  }, [rememberedSessionId, run, tab.actorSessionId, tab.ordinal, tab.runId, tab.siteId]);
+
+  // 实时投影一旦放行（started）即把最新 actor.sessionId 钉入本地记忆。
+  useEffect(() => {
+    if (gate.state === "started" && gate.sessionId !== undefined) {
+      setResolvedSession((previous) =>
+        previous?.key === slotKey && previous.sessionId === gate.sessionId
+          ? previous
+          : { key: slotKey, sessionId: gate.sessionId! },
+      );
+    }
+  }, [gate.sessionId, gate.state, slotKey]);
+
+  // AC-003 journal 兜底恢复：
+  // 当 tab 打开时未带 actorSessionId（queued 期打开），且当前投影无法证明其启动态
+  // （run 已离场、或 run.nodes 被裁剪、或 run 已终态裁剪节点）时，查询 dwf_event journal 核实
+  // 是否已有 node-dispatched / cached node-settled，避免永久卡在「尚未启动」。
+  const isRunTerminal =
+    run !== undefined &&
+    (run.status === "completed" || run.status === "errored" || run.status === "stopped");
+  const shouldProbeJournal =
+    hasSnapshot &&
+    rememberedSessionId === undefined &&
+    (gate.state === "notStarted" || gate.sessionId === undefined) &&
+    (run === undefined || run.truncated === true || isRunTerminal);
+
+  const runProbeReason =
+    run === undefined ? "absent" : run.truncated === true ? "truncated" : run.status;
+
+  useEffect(() => {
+    if (!shouldProbeJournal) return;
+    let alive = true;
+    const scanner = createWorkflowActorSessionJournalScanner({
+      runId: tab.runId,
+      siteId: tab.siteId,
+      ordinal: tab.ordinal,
+    });
+
+    void (async () => {
+      try {
+        let afterSequence: number | undefined;
+        for (let page = 0; page < MAX_JOURNAL_RECOVERY_PAGES; page += 1) {
+          const result = await workflowRunEvents({
+            sessionId: tab.parentSessionId,
+            runId: tab.runId,
+            limit: WORKFLOW_RUN_EVENTS_PAGE_LIMITS.maxEvents,
+            ...(afterSequence === undefined ? {} : { afterSequence }),
+          });
+          if (!alive) return;
+          scanner.consume(result.events);
+          if (scanner.settledOnMinted() || !result.hasMore || result.events.length === 0) {
+            break;
+          }
+          const lastSequence = result.events[result.events.length - 1]?.sequence;
+          if (lastSequence === undefined || lastSequence === afterSequence) {
+            break;
+          }
+          afterSequence = lastSequence;
+        }
+        if (!alive) return;
+        const recovered = scanner.sessionId();
+        if (recovered !== undefined) {
+          setResolvedSession({ key: slotKey, sessionId: recovered });
+        }
+      } catch (error) {
+        if (!alive) return;
+        logger.warn("[workflow-actor] 回查 journal 恢复 actor 会话失败", {
+          error: error instanceof Error ? error.message : String(error),
+          ordinal: tab.ordinal,
+          parentSessionId: tab.parentSessionId,
+          reason: runProbeReason,
+          runId: tab.runId,
+          siteId: tab.siteId,
+        });
+      }
+    })();
+
+    return () => {
+      alive = false;
+    };
+  }, [
+    runProbeReason,
+    shouldProbeJournal,
+    slotKey,
+    tab.ordinal,
+    tab.parentSessionId,
+    tab.runId,
+    tab.siteId,
+    workflowRunEvents,
+  ]);
 
   // `unknown` 与 `started` 都照旧订阅：前者是 run 被淘汰 / 冷恢复后的常态，直接订阅是
   // transcript 唯一的路，真失败时既有的 error + 手动 retry 面板原样保留。没有会话 id 的
-  // 槽位（未启动的药丸开的 tab）只能占位——门读实时投影，actor 带着会话出现即自愈。
+  // 槽位（未启动的药丸开的 tab）只能占位——门读实时投影并在离场/裁剪时由 journal 自愈。
   if (gate.state === "notStarted" || gate.sessionId === undefined) {
-    return <WorkflowActorNotStarted />;
+    return <WorkflowActorNotStarted queued={gate.queued === true} />;
   }
 
   return (

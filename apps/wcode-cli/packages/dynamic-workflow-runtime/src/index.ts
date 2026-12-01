@@ -8,14 +8,18 @@
  */
 
 export {
+  resolveWorkflowSandboxMode,
   runWorkflowScript,
+  SANDBOX_MODE_ENV_VAR,
   type DriverFactory,
   type RunControlBinding,
   type RunWorkflowOptions,
+  type WorkflowSandboxMode,
 } from "./harness.js";
 export {
   childMain,
   renderChildEntry,
+  renderWorkerEntry,
   type ChildMainDeps,
   type ChildReadlineInterface,
   type ChildVmModule,

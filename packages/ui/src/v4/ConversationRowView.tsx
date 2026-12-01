@@ -85,12 +85,20 @@ import {
 } from "@/ToolCallBlocks/renderers/createWorkflowInput.js";
 import { WorkflowRetuneRow } from "@/ToolCallBlocks/renderers/WorkflowRetuneRow.js";
 import { workflowRunDefaultConcurrency } from "@/components/workflow-timeline/workflowRunSettings.js";
-import { isAmendWorkflowToolCall, isFillWorkflowHoleToolCall } from "@/lib/workflowToolNames.js";
+import {
+  isAmendWorkflowToolCall,
+  isCreateWorkflowToolCall,
+  isFillWorkflowHoleToolCall,
+} from "@/lib/workflowToolNames.js";
 import {
   readWorkflowHoleTarget,
   workflowFillCounts,
 } from "@/ToolCallBlocks/renderers/createWorkflowHoleInput.js";
 import { ToolCallBlock } from "@/ToolCallBlocks.js";
+import {
+  useWorkflowRunSummaryByRunId,
+  useWorkflowRunSummaryByToolCallId,
+} from "@/v4/useConversationProjection.js";
 import { resolveWorkflowRunOpenToolCallId } from "@/v4/workflowRunCardJoin.js";
 import { useWCodeIntl } from "@/i18n/IntlProvider.js";
 import { requestTaskNavigation } from "@/store/wcodeSessionStoreNavigation.js";
@@ -1780,14 +1788,12 @@ const ToolCallRowView = memo(function ToolCallRowView({
   // workflow run 详情入口的门控：run 身份走 workflowRuns 投影（schema 里 toolCallId 就是
   // 「工具卡 → 详情页的关联键」），不从工具输出里读——v4 行的 output 只剩一句散文。
   // 命中的摘要同时决定卡片形态：有 run 就是紧凑可点卡，没有就是可展开卡。
-  const workflowRun =
-    context.workflowRunByToolCallId?.get(row.toolCallId) ??
-    // ResumeWorkflowRun 行按 runId 联接：display 载荷带 runId（≡ backgroundTaskId），而投影
-    // 的 run.toolCallId 跨 resume 沿用原始 CreateWorkflow 行——resume 行按 toolCallId 永远
-    // 查不到。命中后 onOpenWorkflowRun 的收窄走同一条路径，tab 身份 runId 键、幂等。
-    (row.display?.kind === "resume_workflow_run"
-      ? context.workflowRunByRunId?.get(row.display.runId)
-      : undefined);
+  // Spec 001 AC-006：仅工作流相关工具行按自身 toolCallId / runId 精确订阅，普通工具行传 undefined 零监听。
+  const isWorkflowOriginTool =
+    row.display?.kind === "create_workflow" ||
+    isCreateWorkflowToolCall(row) ||
+    isAmendWorkflowToolCall(row);
+  const resumeRunId = row.display?.kind === "resume_workflow_run" ? row.display.runId : undefined;
   // 已接进 run 的补全行（docs/dynamic-workflow/presentation.md「The fill row」）：「留白已补全 · {name} ·
   // {k} 个阶段 · {m} 个子代理 ↗」。按入参的 `run_id` 联接投影（补全行的 toolCallId 不是发起行的），只认成功
   // 且编过的行——编不过的补全走下面的编译反馈行，什么都没接进 run。卡下方随之长出新的站（轮尾摘要
@@ -1799,8 +1805,24 @@ const ToolCallRowView = memo(function ToolCallRowView({
         row.display?.kind === "create_workflow" ? row.display.fill : undefined,
       )
     : undefined;
-  const fillRun =
-    fillTarget?.runId === undefined ? undefined : context.workflowRunByRunId?.get(fillTarget.runId);
+  const retune = isAmendWorkflowToolCall(row) ? readWorkflowRetuneCall(row.input) : undefined;
+  const projectionStore = context.projectionStore ?? null;
+  const workflowRunByToolCall =
+    useWorkflowRunSummaryByToolCallId(
+      projectionStore,
+      isWorkflowOriginTool ? row.toolCallId : undefined,
+    ) ?? context.workflowRunByToolCallId?.get(row.toolCallId);
+  const targetRunId = resumeRunId ?? fillTarget?.runId ?? retune?.runId;
+  const workflowRunByTargetRunId =
+    useWorkflowRunSummaryByRunId(projectionStore, targetRunId) ??
+    (targetRunId === undefined ? undefined : context.workflowRunByRunId?.get(targetRunId));
+  const workflowRun =
+    workflowRunByToolCall ??
+    // ResumeWorkflowRun 行按 runId 联接：display 载荷带 runId（≡ backgroundTaskId），而投影
+    // 的 run.toolCallId 跨 resume 沿用原始 CreateWorkflow 行——resume 行按 toolCallId 永远
+    // 查不到。命中后 onOpenWorkflowRun 的收窄走同一条路径，tab 身份 runId 键、幂等。
+    (resumeRunId !== undefined ? workflowRunByTargetRunId : undefined);
+  const fillRun = fillTarget?.runId === undefined ? undefined : workflowRunByTargetRunId;
   if (
     fillTarget !== undefined &&
     fillTarget.holeId !== undefined &&
@@ -1836,11 +1858,7 @@ const ToolCallRowView = memo(function ToolCallRowView({
   }
   // 原因：已启动的工具卡与轮尾摘要重复画同一条实时进度；上方改为普通摘要入口。
   // 只替换成功关联的发起行，编译诊断及 Resume 等其他工具仍走原有渲染。
-  if (
-    workflowRun &&
-    context.workflowRunByToolCallId?.has(row.toolCallId) &&
-    row.status !== "error"
-  ) {
+  if (workflowRun && workflowRunByToolCall !== undefined && row.status !== "error") {
     const workflowName = readWorkflowName(row.input);
     const sessionId = context.sessionId;
     return (
@@ -1870,18 +1888,17 @@ const ToolCallRowView = memo(function ToolCallRowView({
   // 的 `.strict()`，多一个键会让旧端把整条工具结果丢掉，所以这条路不新增任何协议字段。
   // 退回真修订的那一条（run 已结算）两条判据都不成立：它有 display，也铸出一条按 toolCallId
   // 联接得上的 run，上面那个分支先接走它。
-  const retune = isAmendWorkflowToolCall(row) ? readWorkflowRetuneCall(row.input) : undefined;
   if (
     retune !== undefined &&
     row.status === "success" &&
     (row.output?.display ?? row.display) === undefined &&
-    !context.workflowRunByToolCallId?.has(row.toolCallId)
+    workflowRunByToolCall === undefined
   ) {
     const sessionId = context.sessionId;
     // 被调整那条 run 的投影：只为两件事——默认并发（措辞据它把「等于默认」念成「恢复为默认」）与
     // 打开请求里那条 run 的发起行 id。它不进上面的 `workflowRun`：那个变量回答的是「这一行是不是
     // 某条 run 的发起行」，而这一行不是。
-    const retuned = context.workflowRunByRunId?.get(retune.runId);
+    const retuned = workflowRunByTargetRunId;
     const defaultConcurrency =
       retuned?.run === undefined ? undefined : workflowRunDefaultConcurrency(retuned.run);
     return (

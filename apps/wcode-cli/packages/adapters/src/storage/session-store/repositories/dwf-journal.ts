@@ -10,7 +10,7 @@
  * 事务性不在端口面上：需要与 session 写入同原子的场景由 driver 用 `begin immediate` 组合。
  */
 
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type {
   ActorRecord,
   Caps,
@@ -44,7 +44,9 @@ import {
   listActorRows,
   listEventRows,
   listNodeRows,
+  listRunsForSessionReplay,
   sumResultBytes,
+  type DwfReplayRunsOptions,
 } from "./dwf-journal-reads.js";
 import {
   decodeActor,
@@ -74,6 +76,7 @@ import {
 } from "./dwf-journal-introspection.js";
 
 export type { DwfArtifactItem, DwfArtifactItemsQuery } from "./dwf-journal-artifacts.js";
+export type { DwfReplayRunsOptions } from "./dwf-journal-reads.js";
 // run 内省读面（DwfRunIntrospectionQueries 及其 SQL）住在 dwf-journal-introspection.ts
 //（max-lines 拆分）；类型仍从本文件导出，既有 importer 不必改路径。
 export type {
@@ -83,51 +86,284 @@ export type {
   DwfRunLifeSpan,
 } from "./dwf-journal-introspection.js";
 
+const MICRO_BATCH_FLUSH_MS = 10;
+const MAX_MICRO_BATCH_SIZE = 128;
+const SQLITE_CONSTRAINT_UNIQUE = 2067;
+
+/**
+ * 可进入短窗微批量事务的高频进度事件（Spec 001 AC-014）。
+ * 所有生命周期边界事件（run-started / run-settled / hole-reached / hole-filled /
+ * escalation-raised / node-settled 等）与任何读操作前均会同步 flush，保证因果序与外部可读一致。
+ */
+const MICRO_BATCHABLE_EVENT_TYPES: ReadonlySet<RunEvent["type"]> = new Set([
+  "node-waiting",
+  "node-executing",
+  "node-progress",
+  "usage-updated",
+  "concurrency-changed",
+]);
+
+interface PendingBufferedEvent {
+  runId: string;
+  sequence: number;
+  type: RunEvent["type"];
+  payloadJson: string;
+  timeCreated: number;
+}
+
+const CREATE_RUN_SQL = `
+  insert into dwf_run (
+    id, parent_session_id, cwd, name, script_text, script_hash, tool_call_id,
+    args_json, resumed_from, caps_max_concurrency,
+    spent_tokens, status, failure_json, result_json, time_created, time_updated
+  ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`;
+const GET_RUN_SQL = "select * from dwf_run where id = ?";
+const UPDATE_RUN_NON_TERMINAL_SQL = `
+  update dwf_run set
+    status = ?,
+    failure_json = null,
+    result_json = null,
+    time_updated = ?
+  where id = ?
+`;
+const UPDATE_RUN_TERMINAL_SQL = `
+  update dwf_run set
+    status = ?,
+    failure_json = ?,
+    result_json = coalesce(?, result_json),
+    time_updated = ?
+  where id = ?
+`;
+const UPDATE_RUN_USAGE_SQL = "update dwf_run set spent_tokens = ?, time_updated = ? where id = ?";
+const UPDATE_RUN_CAPS_SQL =
+  "update dwf_run set caps_max_concurrency = ?, time_updated = ? where id = ?";
+const UPDATE_RUN_SCRIPT_SQL =
+  "update dwf_run set script_text = ?, script_hash = ?, time_updated = ? where id = ?";
+const LIST_NON_TERMINAL_RUNS_SQL = `
+  select * from dwf_run
+  where parent_session_id = ?
+    and status not in ('completed', 'failed', 'cancelled')
+  order by id
+`;
+const ACTIVITY_HISTORY_RUNS_SQL = `
+  select r.id as runId, r.status,
+    coalesce((select max(e.sequence) from dwf_event e where e.run_id = r.id), -1) as sequence
+  from dwf_run r where r.parent_session_id = ?
+`;
+const ACTIVITY_HISTORY_CHILDREN_SQL = `
+  select distinct a.session_id as sessionId from dwf_actor a
+  join dwf_run r on r.id = a.run_id
+  where r.parent_session_id = ? and a.session_id is not null
+`;
+const UPSERT_ACTOR_SQL = `
+  insert into dwf_actor (
+    run_id, site_id, ordinal, name, persona_json, session_id, resolved_model,
+    time_created, time_updated
+  ) values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  on conflict(run_id, site_id, ordinal) do update set
+    name = excluded.name,
+    persona_json = excluded.persona_json,
+    session_id = excluded.session_id,
+    resolved_model = excluded.resolved_model,
+    time_updated = excluded.time_updated
+`;
+const GET_ACTOR_SQL = "select * from dwf_actor where run_id = ? and site_id = ? and ordinal = ?";
+const UPSERT_NODE_SQL = `
+  insert into dwf_node (
+    run_id, site_id, ordinal, kind, actor_site_id, actor_ordinal, actor_seq,
+    input_hash, status, result_json, error_json, stats_json, message_boundary,
+    artifact_id, input_json, time_created, time_updated
+  ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  on conflict(run_id, site_id, ordinal) do update set
+    kind = excluded.kind,
+    actor_site_id = excluded.actor_site_id,
+    actor_ordinal = excluded.actor_ordinal,
+    actor_seq = excluded.actor_seq,
+    input_hash = excluded.input_hash,
+    status = excluded.status,
+    result_json = excluded.result_json,
+    error_json = excluded.error_json,
+    stats_json = excluded.stats_json,
+    message_boundary = excluded.message_boundary,
+    artifact_id = excluded.artifact_id,
+    input_json = excluded.input_json,
+    time_updated = excluded.time_updated
+`;
+const INSERT_EVENT_AUTO_SEQ_SQL = `
+  insert into dwf_event (run_id, sequence, type, payload_json, time_created)
+  values (
+    ?,
+    coalesce((select max(sequence) + 1 from dwf_event where run_id = ?), 0),
+    ?, ?, ?
+  )
+  returning sequence
+`;
+const INSERT_EVENT_EXPLICIT_SEQ_SQL = `
+  insert into dwf_event (run_id, sequence, type, payload_json, time_created)
+  values (?, ?, ?, ?, ?)
+`;
+const SELECT_RUN_AND_NEXT_SEQ_SQL = `
+  select
+    exists(select 1 from dwf_run where id = ?) as run_exists,
+    coalesce((select max(sequence) + 1 from dwf_event where run_id = ?), 0) as next_seq
+`;
+
+function isUniqueConstraintError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  if ("errcode" in error && error.errcode === SQLITE_CONSTRAINT_UNIQUE) return true;
+  return error instanceof Error && error.message.includes("UNIQUE constraint failed");
+}
+
 class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQueries {
+  private readonly statements = new Map<string, StatementSync>();
+  private pendingEvents: PendingBufferedEvent[] = [];
+  private readonly batchNextSequence = new Map<string, number>();
+  private flushTimer: ReturnType<typeof setTimeout> | undefined;
+
   constructor(private readonly db: DatabaseSync) {}
 
+  private prepare(sql: string): StatementSync {
+    let statement = this.statements.get(sql);
+    if (statement === undefined) {
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
+
+  private isDbOpen(): boolean {
+    try {
+      return this.db.isOpen !== false;
+    } catch {
+      return true;
+    }
+  }
+
+  private isDbInTransaction(): boolean {
+    try {
+      return this.db.isTransaction === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 将微批量缓冲中的高频进度事件以单笔 `BEGIN IMMEDIATE ... COMMIT` 事务同步落盘。 */
+  flushPendingWrites(): void {
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    if (this.pendingEvents.length === 0) {
+      this.batchNextSequence.clear();
+      return;
+    }
+    const batch = this.pendingEvents;
+    this.pendingEvents = [];
+    this.batchNextSequence.clear();
+    if (!this.isDbOpen()) return;
+    const insertExplicit = this.prepare(INSERT_EVENT_EXPLICIT_SEQ_SQL);
+    const insertAuto = this.prepare(INSERT_EVENT_AUTO_SEQ_SQL);
+    const inExistingTx = this.isDbInTransaction();
+    if (!inExistingTx) this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const item of batch) {
+        try {
+          insertExplicit.run(
+            item.runId,
+            item.sequence,
+            item.type,
+            item.payloadJson,
+            item.timeCreated,
+          );
+        } catch (error) {
+          // 跨进程并发写入（另一进程在 10ms 批窗内对同一 run 追加了相同序号）时，
+          // 回落到原子 MAX(sequence)+1 插入，保证不丢事件且序号唯一。
+          if (!isUniqueConstraintError(error)) throw error;
+          insertAuto.get(item.runId, item.runId, item.type, item.payloadJson, item.timeCreated);
+        }
+      }
+      if (!inExistingTx) this.db.exec("COMMIT");
+    } catch (error) {
+      if (!inExistingTx && this.isDbInTransaction()) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // 保留首个错误
+        }
+      }
+      throw error;
+    }
+  }
+
+  dispose(): void {
+    this.flushPendingWrites();
+    this.statements.clear();
+  }
+
+  private scheduleMicroBatchFlush(): void {
+    if (this.flushTimer !== undefined) return;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = undefined;
+      try {
+        this.flushPendingWrites();
+      } catch {
+        // 后台定时器回调不可向事件循环抛出未捕获异常；若下次读/边界写时库仍健康会正常触发。
+      }
+    }, MICRO_BATCH_FLUSH_MS);
+    this.flushTimer.unref?.();
+  }
+
+  private allocateBufferedEventSequence(runId: string): number {
+    const cached = this.batchNextSequence.get(runId);
+    if (cached !== undefined) {
+      this.batchNextSequence.set(runId, cached + 1);
+      return cached;
+    }
+    const row = this.prepare(SELECT_RUN_AND_NEXT_SEQ_SQL).get(runId, runId) as
+      | { run_exists: number | bigint; next_seq: number | bigint }
+      | undefined;
+    if (!row || Number(row.run_exists) === 0) {
+      throw new Error(`FOREIGN KEY constraint failed: dwf journal unknown run: ${runId}`);
+    }
+    const nextSeq = Number(row.next_seq);
+    this.batchNextSequence.set(runId, nextSeq + 1);
+    return nextSeq;
+  }
+
   createRun(record: RunRecord): void {
+    this.flushPendingWrites();
     const now = Date.now();
     // 逻辑 → 物理（零迁移终态编码，见 dwf-journal-codecs.ts 文件头）。
     const settlement = encodeRunSettlement(record.status, record);
     try {
-      this.db
-        .prepare(
-          `
-          insert into dwf_run (
-            id, parent_session_id, cwd, name, script_text, script_hash, tool_call_id,
-            args_json, resumed_from, caps_max_concurrency,
-            spent_tokens, status, failure_json, result_json, time_created, time_updated
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `,
-        )
-        .run(
-          record.runId,
-          record.parentSessionId ?? null,
-          record.cwd ?? null,
-          // name 与 scriptText / cwd 同一条元数据路：只在建 run 这一刻写入，此后没有任何
-          // 写入者碰它（updateRunStatus 刻意不列这一列）。
-          record.name ?? null,
-          record.scriptText ?? null,
-          record.scriptHash ?? null,
-          record.toolCallId ?? null,
-          // 实参与 scriptText 同一条元数据路：只在建 run 这一刻写入，此后没有任何写入者
-          // 碰它——resume 读回来重放的必须是被批准的那一份。
-          encodeJson(record.args),
-          // lineage 同属这条只写一次的元数据路：修订是 supersede，前驱行零触碰，
-          // 所以「本 run 修订自谁」只有建 run 这一刻能写下。
-          record.resumedFrom ?? null,
-          // caps 与上面几列**不**同路：它不是只写一次的元数据。`updateRunCaps` 是这一列的第二个
-          // 写入者——一次只改 `max_concurrency` 的修订就地作用在活着的 run 上，而 resume 沿用
-          // 行里的值（docs/dynamic-workflow/concurrency.md「Two bounds on a run」）。
-          record.caps.maxConcurrency,
-          record.spentTokens,
-          settlement.status,
-          settlement.failureJson,
-          encodeResultJson(record.result),
-          now,
-          now,
-        );
+      this.prepare(CREATE_RUN_SQL).run(
+        record.runId,
+        record.parentSessionId ?? null,
+        record.cwd ?? null,
+        // name 与 scriptText / cwd 同一条元数据路：只在建 run 这一刻写入，此后没有任何
+        // 写入者碰它（updateRunStatus 刻意不列这一列）。
+        record.name ?? null,
+        record.scriptText ?? null,
+        record.scriptHash ?? null,
+        record.toolCallId ?? null,
+        // 实参与 scriptText 同一条元数据路：只在建 run 这一刻写入，此后没有任何写入者
+        // 碰它——resume 读回来重放的必须是被批准的那一份。
+        encodeJson(record.args),
+        // lineage 同属这条只写一次的元数据路：修订是 supersede，前驱行零触碰，
+        // 所以「本 run 修订自谁」只有建 run 这一刻能写下。
+        record.resumedFrom ?? null,
+        // caps 与上面几列**不**同路：它不是只写一次的元数据。`updateRunCaps` 是这一列的第二个
+        // 写入者——一次只改 `max_concurrency` 的修订就地作用在活着的 run 上，而 resume 沿用
+        // 行里的值（docs/dynamic-workflow/concurrency.md「Two bounds on a run」）。
+        record.caps.maxConcurrency,
+        record.spentTokens,
+        settlement.status,
+        settlement.failureJson,
+        encodeResultJson(record.result),
+        now,
+        now,
+      );
     } catch (error) {
       // 重复 run 是调用方的契约错误，值得一条能直接读懂的消息；其余失败（FK、磁盘、约束）原样上抛。
       if (this.getRun(record.runId) !== undefined) {
@@ -138,31 +374,20 @@ class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQuer
   }
 
   getRun(runId: string): RunRecord | undefined {
-    const row = this.db.prepare("select * from dwf_run where id = ?").get(runId) as
-      | DwfRunRow
-      | undefined;
+    this.flushPendingWrites();
+    const row = this.prepare(GET_RUN_SQL).get(runId) as DwfRunRow | undefined;
     return row ? decodeRun(row) : undefined;
   }
 
   updateRunStatus(runId: string, status: RunStatus, settlement?: RunSettlementRecord): void {
+    this.flushPendingWrites();
     const now = Date.now();
     // 非终态 = 无 settlement：resume 把 run 翻回 running 时必须清掉上一世的 failure_json /
     // result_json——引擎的 resume 分支不带结算袋，「缺席键 = 不触碰」的终态语义会让孤儿收敛
     // 写下的 Interrupted 失败与 running 并存。矛盾的结算袋（非终态却携带 failure/result）
     // 同样按清空处理（契约测钉住，两实现同语义）。
     if (status === "pending" || status === "running") {
-      const { changes } = this.db
-        .prepare(
-          `
-          update dwf_run set
-            status = ?,
-            failure_json = null,
-            result_json = null,
-            time_updated = ?
-          where id = ?
-          `,
-        )
-        .run(status, now, runId);
+      const { changes } = this.prepare(UPDATE_RUN_NON_TERMINAL_SQL).run(status, now, runId);
       this.assertRunTouched(changes, runId);
       return;
     }
@@ -178,25 +403,20 @@ class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQuer
     // `result_json` 保留 coalesce：产物的语义是「缺席 = 不触碰」（契约用例「keeps an
     // already-settled artifact when a later write omits it」），一次不带产物的重复结算不该抹掉它。
     const encoded = encodeRunSettlement(status, settlement);
-    const { changes } = this.db
-      .prepare(
-        `
-        update dwf_run set
-          status = ?,
-          failure_json = ?,
-          result_json = coalesce(?, result_json),
-          time_updated = ?
-        where id = ?
-        `,
-      )
-      .run(encoded.status, encoded.failureJson, encodeResultJson(settlement?.result), now, runId);
+    const { changes } = this.prepare(UPDATE_RUN_TERMINAL_SQL).run(
+      encoded.status,
+      encoded.failureJson,
+      encodeResultJson(settlement?.result),
+      now,
+      runId,
+    );
     this.assertRunTouched(changes, runId);
   }
 
   updateRunUsage(runId: string, spentTokens: number): void {
-    const { changes } = this.db
-      .prepare("update dwf_run set spent_tokens = ?, time_updated = ? where id = ?")
-      .run(spentTokens, Date.now(), runId);
+    // 仅更新 dwf_run.spent_tokens，不碰 dwf_event，刻意不打断高频进度事件的 10ms 微批量窗口，
+    // 同时保持同步写盘（立即可见、未知 run 同步报错、紧跟 db.close() 不丢用量）。
+    const { changes } = this.prepare(UPDATE_RUN_USAGE_SQL).run(spentTokens, Date.now(), runId);
     this.assertRunTouched(changes, runId);
   }
 
@@ -207,9 +427,12 @@ class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQuer
    * 零迁移：列早已存在，本方法只是它的第二个写入者。
    */
   updateRunCaps(runId: string, caps: Caps): void {
-    const { changes } = this.db
-      .prepare("update dwf_run set caps_max_concurrency = ?, time_updated = ? where id = ?")
-      .run(caps.maxConcurrency, Date.now(), runId);
+    this.flushPendingWrites();
+    const { changes } = this.prepare(UPDATE_RUN_CAPS_SQL).run(
+      caps.maxConcurrency,
+      Date.now(),
+      runId,
+    );
     this.assertRunTouched(changes, runId);
   }
 
@@ -222,9 +445,13 @@ class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQuer
    * 早已存在，本方法只是它们的第二个写入者。
    */
   updateRunScript(runId: string, scriptText: string, scriptHash: string): void {
-    const { changes } = this.db
-      .prepare("update dwf_run set script_text = ?, script_hash = ?, time_updated = ? where id = ?")
-      .run(scriptText, scriptHash, Date.now(), runId);
+    this.flushPendingWrites();
+    const { changes } = this.prepare(UPDATE_RUN_SCRIPT_SQL).run(
+      scriptText,
+      scriptHash,
+      Date.now(),
+      runId,
+    );
     this.assertRunTouched(changes, runId);
   }
 
@@ -240,39 +467,38 @@ class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQuer
    * `NULL`，所以父会话缺席的行不属于任何会话，也就不会被任何一次收敛碰到。
    */
   listNonTerminalRuns(parentSessionId: string): RunRecord[] {
+    this.flushPendingWrites();
     // 物理终态集（failed / cancelled 是逻辑 errored / stopped 的落库形态，不迁移）。
-    const rows = this.db
-      .prepare(
-        `
-        select * from dwf_run
-        where parent_session_id = ?
-          and status not in ('completed', 'failed', 'cancelled')
-        order by id
-        `,
-      )
-      .all(parentSessionId) as unknown as DwfRunRow[];
+    const rows = this.prepare(LIST_NON_TERMINAL_RUNS_SQL).all(
+      parentSessionId,
+    ) as unknown as DwfRunRow[];
     return rows.map(decodeRun);
   }
 
   // ---- 宿主侧 run 内省读面：SQL 与论证住在 dwf-journal-introspection.ts，这里只做委托。
 
   listRuns(query: DwfListRunsQuery): DwfRunListItem[] {
+    this.flushPendingWrites();
     return listRuns(this.db, query);
   }
 
   getRunRow(runId: string): DwfRunDetailRow | undefined {
+    this.flushPendingWrites();
     return getRunRow(this.db, runId);
   }
 
   countNodesByStatus(runId: string): DwfNodeStatusCounts {
+    this.flushPendingWrites();
     return countNodesByStatus(this.db, runId);
   }
 
   listRecentLogEvents(runId: string, limit: number): StoredEvent[] {
+    this.flushPendingWrites();
     return listRecentLogEvents(this.db, runId, limit);
   }
 
   listRunLifeSpans(runId: string): DwfRunLifeSpan[] {
+    this.flushPendingWrites();
     return listRunLifeSpans(this.db, runId);
   }
 
@@ -280,121 +506,88 @@ class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQuer
   getActivityHistory(
     parentSessionId: string,
   ): import("@wcode/contracts").DynamicWorkflowActivityHistory {
-    const runs = this.db
-      .prepare(`
-      select r.id as runId, r.status,
-        coalesce((select max(e.sequence) from dwf_event e where e.run_id = r.id), -1) as sequence
-      from dwf_run r where r.parent_session_id = ?
-    `)
-      .all(parentSessionId) as Array<{ runId: string; status: string; sequence: number }>;
-    const children = this.db
-      .prepare(`
-      select distinct a.session_id as sessionId from dwf_actor a
-      join dwf_run r on r.id = a.run_id
-      where r.parent_session_id = ? and a.session_id is not null
-    `)
-      .all(parentSessionId) as Array<{ sessionId: string }>;
+    this.flushPendingWrites();
+    const runs = this.prepare(ACTIVITY_HISTORY_RUNS_SQL).all(parentSessionId) as Array<{
+      runId: string;
+      status: string;
+      sequence: number;
+    }>;
+    const children = this.prepare(ACTIVITY_HISTORY_CHILDREN_SQL).all(parentSessionId) as Array<{
+      sessionId: string;
+    }>;
     return { runs, childSessionIds: children.map((row) => row.sessionId) };
   }
 
   listRunsByParentSession(parentSessionId: string, limit: number): DwfRunSessionListItem[] {
+    this.flushPendingWrites();
     return listRunsByParentSession(this.db, parentSessionId, limit);
   }
 
+  listRunsForSessionReplay(
+    parentSessionId: string,
+    options?: DwfReplayRunsOptions,
+  ): DwfRunSessionListItem[] {
+    this.flushPendingWrites();
+    return listRunsForSessionReplay(this.db, parentSessionId, options, (sql) => this.prepare(sql));
+  }
+
   putActor(record: ActorRecord): void {
+    this.flushPendingWrites();
     const now = Date.now();
-    this.db
-      .prepare(
-        `
-        insert into dwf_actor (
-          run_id, site_id, ordinal, name, persona_json, session_id, resolved_model,
-          time_created, time_updated
-        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        on conflict(run_id, site_id, ordinal) do update set
-          name = excluded.name,
-          persona_json = excluded.persona_json,
-          session_id = excluded.session_id,
-          resolved_model = excluded.resolved_model,
-          time_updated = excluded.time_updated
-        `,
-      )
-      .run(
-        record.runId,
-        record.siteId,
-        record.ordinal,
-        record.name ?? null,
-        encodeJson(record.persona),
-        record.sessionId ?? null,
-        record.resolvedModel ?? null,
-        now,
-        now,
-      );
+    this.prepare(UPSERT_ACTOR_SQL).run(
+      record.runId,
+      record.siteId,
+      record.ordinal,
+      record.name ?? null,
+      encodeJson(record.persona),
+      record.sessionId ?? null,
+      record.resolvedModel ?? null,
+      now,
+      now,
+    );
   }
 
   getActor(runId: string, siteId: string, ordinal: number): ActorRecord | undefined {
-    const row = this.db
-      .prepare("select * from dwf_actor where run_id = ? and site_id = ? and ordinal = ?")
-      .get(runId, siteId, ordinal) as DwfActorRow | undefined;
+    this.flushPendingWrites();
+    const row = this.prepare(GET_ACTOR_SQL).get(runId, siteId, ordinal) as DwfActorRow | undefined;
     return row ? decodeActor(row) : undefined;
   }
 
   listActors(runId: string, opts: ListActorsOptions): ActorRecord[] {
+    this.flushPendingWrites();
     return listActorRows(this.db, runId, opts);
   }
 
   putNode(record: NodeRecord): void {
+    this.flushPendingWrites();
     // 准入（running）→ 结算 → 统计回填都走同一条 upsert，键是 (run_id, site_id, ordinal)。
     const now = Date.now();
-    this.db
-      .prepare(
-        `
-        insert into dwf_node (
-          run_id, site_id, ordinal, kind, actor_site_id, actor_ordinal, actor_seq,
-          input_hash, status, result_json, error_json, stats_json, message_boundary,
-          artifact_id, input_json, time_created, time_updated
-        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        on conflict(run_id, site_id, ordinal) do update set
-          kind = excluded.kind,
-          actor_site_id = excluded.actor_site_id,
-          actor_ordinal = excluded.actor_ordinal,
-          actor_seq = excluded.actor_seq,
-          input_hash = excluded.input_hash,
-          status = excluded.status,
-          result_json = excluded.result_json,
-          error_json = excluded.error_json,
-          stats_json = excluded.stats_json,
-          message_boundary = excluded.message_boundary,
-          artifact_id = excluded.artifact_id,
-          input_json = excluded.input_json,
-          time_updated = excluded.time_updated
-        `,
-      )
-      .run(
-        record.runId,
-        record.siteId,
-        record.ordinal,
-        record.kind,
-        record.actorSiteId ?? null,
-        record.actorOrdinal ?? null,
-        record.actorSeq ?? null,
-        record.inputHash,
-        record.status,
-        encodeResultJson(record.result),
-        encodeJson(record.error),
-        encodeJson(record.stats),
-        // 与 stats_json 同族的 driver 补写列：upsert 整条替换，所以补写方必须先 getNode
-        // 再把整条记录铺开重写（契约测钉住这个读改写形状）。
-        record.messageBoundary ?? null,
-        // 产物 id 与 kind 同属**引擎在两次写里都带着**的身份列（准入 running 与结算
-        // completed/failed 写的是同一个 id）：upsert 整条替换，所以少写一次就等于把
-        // 结算行的产物归属抹掉，那条发布在「本 run 有哪些产物」的读面上直接消失。
-        record.artifactId ?? null,
-        // 0030：有界输入与 kind / artifact_id 同属「引擎两次写都带着」的列——upsert 整条替换，
-        // 结算漏写一次就把准入记下的 op / args 抹回 NULL。
-        encodeJson(record.input),
-        now,
-        now,
-      );
+    this.prepare(UPSERT_NODE_SQL).run(
+      record.runId,
+      record.siteId,
+      record.ordinal,
+      record.kind,
+      record.actorSiteId ?? null,
+      record.actorOrdinal ?? null,
+      record.actorSeq ?? null,
+      record.inputHash,
+      record.status,
+      encodeResultJson(record.result),
+      encodeJson(record.error),
+      encodeJson(record.stats),
+      // 与 stats_json 同族的 driver 补写列：upsert 整条替换，所以补写方必须先 getNode
+      // 再把整条记录铺开重写（契约测钉住这个读改写形状）。
+      record.messageBoundary ?? null,
+      // 产物 id 与 kind 同属**引擎在两次写里都带着**的身份列（准入 running 与结算
+      // completed/failed 写的是同一个 id）：upsert 整条替换，所以少写一次就等于把
+      // 结算行的产物归属抹掉，那条发布在「本 run 有哪些产物」的读面上直接消失。
+      record.artifactId ?? null,
+      // 0030：有界输入与 kind / artifact_id 同属「引擎两次写都带着」的列——upsert 整条替换，
+      // 结算漏写一次就把准入记下的 op / args 抹回 NULL。
+      encodeJson(record.input),
+      now,
+      now,
+    );
   }
 
   // ---- 节点 / 事件 / actor 的列表读：SQL 与论证住在 dwf-journal-reads.ts（读面选项全部下推）。
@@ -405,30 +598,37 @@ class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQuer
     ordinal: number,
     opts?: GetNodeOptions,
   ): NodeRecord | undefined {
+    this.flushPendingWrites();
     return getNodeRow(this.db, runId, siteId, ordinal, opts);
   }
 
   listNodes(runId: string, opts: ListNodesOptions): NodeRecord[] {
+    this.flushPendingWrites();
     return listNodeRows(this.db, runId, opts);
   }
 
   countNodes(runId: string, kind: NodeKind): number {
+    this.flushPendingWrites();
     return countNodeRows(this.db, runId, kind);
   }
 
   sumResultBytes(runId: string, kind: NodeKind): number {
+    this.flushPendingWrites();
     return sumResultBytes(this.db, runId, kind);
   }
 
   listArtifactRows(runId: string): NodeRecord[] {
+    this.flushPendingWrites();
     return listArtifactRows(this.db, runId);
   }
 
   countTaggedReports(runId: string): ReadonlyMap<string, number> {
+    this.flushPendingWrites();
     return countTaggedReports(this.db, runId);
   }
 
   listWorldNodes(runId: string): DwfWorldNodeRow[] {
+    this.flushPendingWrites();
     return listWorldNodes(this.db, runId);
   }
 
@@ -437,6 +637,7 @@ class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQuer
     artifactId: string,
     query: DwfArtifactItemsQuery,
   ): { items: DwfArtifactItem[]; hasMore: boolean } {
+    this.flushPendingWrites();
     return listArtifactItems(this.db, runId, artifactId, query);
   }
 
@@ -444,6 +645,7 @@ class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQuer
     runId: string,
     query: DwfEventPageQuery,
   ): { events: StoredEvent[]; hasMore: boolean } {
+    this.flushPendingWrites();
     return listEventPage(this.db, runId, query);
   }
 
@@ -451,23 +653,32 @@ class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQuer
     // 写进 time_created 的那一刻要原样回给调用方：读回这一行时 decodeEvent 给的是同一个数，
     // 追加路径却拿不到它，就会出现「刚写的事件没有时刻、读回来才有」这种两面不一致。
     const timeCreated = Date.now();
+    if (MICRO_BATCHABLE_EVENT_TYPES.has(event.type)) {
+      const sequence = this.allocateBufferedEventSequence(runId);
+      this.pendingEvents.push({
+        runId,
+        sequence,
+        type: event.type,
+        payloadJson: JSON.stringify(event),
+        timeCreated,
+      });
+      if (this.pendingEvents.length >= MAX_MICRO_BATCH_SIZE) {
+        this.flushPendingWrites();
+      } else {
+        this.scheduleMicroBatchFlush();
+      }
+      return { sequence, event, timeCreated };
+    }
+    this.flushPendingWrites();
     // 序号分配与写入必须是同一条语句：MAX(sequence)+1 单独读一次再插入，会在多进程
     // （WAL 下 wcode 允许多个 Agent 共享同一个库）之间竞争出重复序号。
-    const row = this.db
-      .prepare(
-        `
-        insert into dwf_event (run_id, sequence, type, payload_json, time_created)
-        values (
-          ?,
-          coalesce((select max(sequence) + 1 from dwf_event where run_id = ?), 0),
-          ?, ?, ?
-        )
-        returning sequence
-        `,
-      )
-      .get(runId, runId, event.type, JSON.stringify(event), timeCreated) as
-      | Pick<DwfEventRow, "sequence">
-      | undefined;
+    const row = this.prepare(INSERT_EVENT_AUTO_SEQ_SQL).get(
+      runId,
+      runId,
+      event.type,
+      JSON.stringify(event),
+      timeCreated,
+    ) as Pick<DwfEventRow, "sequence"> | undefined;
     if (row === undefined) {
       throw new Error(`dwf journal: event insert returned no sequence for run: ${runId}`);
     }
@@ -475,6 +686,7 @@ class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQuer
   }
 
   listEvents(runId: string, opts: ListEventsOptions): StoredEvent[] {
+    this.flushPendingWrites();
     return listEventRows(this.db, runId, opts);
   }
 

@@ -26,22 +26,14 @@ import {
   createWorkflowPhaseAlongside,
   createWorkflowPhaseNames,
 } from "@wcode/contracts";
-import type {
-  ToolApprovalGate,
-  ToolEntry,
-  ToolExecutionContext,
-  ToolHandler,
-} from "../types.js";
+import type { ToolApprovalGate, ToolEntry, ToolExecutionContext, ToolHandler } from "../types.js";
 import { CREATE_WORKFLOW_TOOL_DESCRIPTION } from "./create-workflow-description.js";
 import {
   CREATE_WORKFLOW_FAILURE_CODE,
   resolveCreateWorkflowInput,
   validateCreateWorkflowSource,
 } from "./create-workflow-source.js";
-import {
-  describeWorkflowSubagentModel,
-  parseWorkflowSubagentModel,
-} from "./model-reference.js";
+import { describeWorkflowSubagentModel, parseWorkflowSubagentModel } from "./model-reference.js";
 import { boundGraphOfAnalysis, displayOfAnalysis } from "./workflow-analysis-display.js";
 import { recordAuthoredWorkflowDraft } from "./workflow-draft-read-state.js";
 import { resolveWorkflowDraftName, writeWorkflowDraft } from "./workflow-drafts.js";
@@ -52,7 +44,7 @@ import {
   workflowScriptFileNote,
   type WorkflowScriptLocation,
 } from "./workflow-script-notes.js";
-import { analyzeScript } from "./workflow-script-analysis.js";
+import { analyzeScript, analyzeScriptAsync } from "./workflow-script-analysis.js";
 import { describeWorkflowScriptPath } from "./workflow-script-path.js";
 import { createWorkflowNeedsSkill, requireDynamicWorkflowSkill } from "./workflow-skill-gate.js";
 import {
@@ -97,7 +89,9 @@ const createWorkflowHandler: ToolHandler = async (input, context) => {
   const saved = parsed.saved;
   const cwd = context.workingDirectory;
 
-  const analysis = analyzeScript(script);
+  // Spec 001 AC-012：冷脚本分析经 `analyzeScriptAsync` 卸载至专用编译 `worker_thread` 并命中
+  // SHA-256 LRU 缓存，避免百并发提交新脚本时阻塞 CLI 主线程事件循环。
+  const analysis = await analyzeScriptAsync(script);
   // 脚本点名的模型（docs/dynamic-workflow/launch.md「Models the script names」）：`resolveInput` 已把
   // 解得出来的写进 `model_bindings`，没绑定的名字在这里报成 9011——与编译错误同一条路，改的是脚本。
   const modelBindings = readScriptModelBindings(parsed);
@@ -296,9 +290,7 @@ function diagnosticsNote(
       // 定义本身也按模型面的写法给：它接下来若要改定义，走的是 `SaveWorkflow`，但读到一个
       // 绝对路径而其余路径都是工作区相对的，会让人以为那是另一台机器上的东西。
       savedPath:
-        saved.path === undefined
-          ? location.described
-          : describeWorkflowScriptPath(saved.path, cwd),
+        saved.path === undefined ? location.described : describeWorkflowScriptPath(saved.path, cwd),
       draft: location.described,
     });
   }
@@ -400,6 +392,16 @@ export const createWorkflowToolEntry: ToolEntry = {
       context.workingDirectory ?? ".",
       context.modelCatalogPort,
     );
+    // Spec 001 AC-012：在异步解析阶段预热冷脚本分析（卸载至编译 worker_thread 并写入 SHA-256 LRU），
+    // 使后续 withScriptModelBindingsResolved / prepareApproval / handler 均命中缓存且不阻塞主线程。
+    if (
+      resolved.result === true &&
+      typeof resolved.input === "object" &&
+      resolved.input !== null &&
+      typeof (resolved.input as { script?: unknown }).script === "string"
+    ) {
+      await analyzeScriptAsync((resolved.input as { script: string }).script);
+    }
     // 脚本点名的模型在脚本归一化之后解析（三条来源此刻都有 `script`），确认窗画的就是将要生效的绑定。
     const resolution = withScriptModelBindingsResolved(resolved, context.modelCatalogPort);
     // 确认窗可调的两项设置随归一化一起回填（docs/dynamic-workflow/launch.md「Adjusting the settings

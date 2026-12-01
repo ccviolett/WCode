@@ -1,6 +1,7 @@
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { wcodeProtocolMethods, type WCodeProtocolMessage } from "@wcode/shared";
+import { V4_METHODS } from "@wcode/shared/wcode-protocol-v4";
 import { WCodeProtocolNdjsonConnection } from "../src/wcode-protocol/transport.js";
 
 describe("WCodeProtocolNdjsonConnection", () => {
@@ -1043,5 +1044,133 @@ describe("workspace presentation admission", () => {
     await failed;
     expect(clearPostResponseMessages).toHaveBeenCalledTimes(1);
     input.destroy();
+  });
+});
+
+describe("workflow read-only RPC and connection flow bypass (AC-015)", () => {
+  const WORKFLOW_READ_METHODS = [
+    V4_METHODS.conversationWorkflowRuns,
+    V4_METHODS.conversationWorkflowRunEvents,
+    V4_METHODS.conversationWorkflowRunArtifacts,
+    V4_METHODS.conversationWorkflowRunArtifactData,
+    V4_METHODS.conversationWorkflowRunArtifactRead,
+    V4_METHODS.conversationWorkflowRunWorkspace,
+    V4_METHODS.conversationWorkflowRunNodeResult,
+  ] as const;
+
+  it("dispatches all 7 workflow read-only RPCs and v4/connection/flow without waiting for a slow serial RPC", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const serialGate = Promise.withResolvers<void>();
+    const flowGate = Promise.withResolvers<void>();
+    const entered: string[] = [];
+    const flowStates: string[] = [];
+    const responses: Array<{ id: string | number; result?: unknown }> = [];
+    output.on("data", (chunk: Buffer) => {
+      for (const line of chunk.toString("utf8").trim().split("\n")) {
+        if (line) responses.push(JSON.parse(line));
+      }
+    });
+    const connection = new WCodeProtocolNdjsonConnection({
+      input,
+      output,
+      handleMessage: async (message) => {
+        if (!("id" in message) || !("method" in message)) return;
+        entered.push(message.method);
+        if (message.method === wcodeProtocolMethods.sessionCompact) {
+          await serialGate.promise;
+        }
+        if (message.method === V4_METHODS.connectionFlow) {
+          const state = (message.params as { state?: string } | undefined)?.state ?? "";
+          if (state === "saturated") {
+            await flowGate.promise;
+          }
+          flowStates.push(state);
+        }
+        return { id: message.id, result: { ok: true } };
+      },
+    });
+    connection.start();
+    try {
+      input.write(
+        [
+          frame({
+            id: "slow-serial",
+            method: wcodeProtocolMethods.sessionCompact,
+            params: { sessionId: "s1" },
+          }),
+          frame({
+            id: "queued-ordinary",
+            method: wcodeProtocolMethods.sessionRead,
+            params: { sessionId: "s1" },
+          }),
+          frame({
+            id: "flow-1",
+            method: V4_METHODS.connectionFlow,
+            params: { connectionId: "c1", state: "saturated" },
+          }),
+          frame({
+            id: "flow-2",
+            method: V4_METHODS.connectionFlow,
+            params: { connectionId: "c1", state: "drained" },
+          }),
+          ...WORKFLOW_READ_METHODS.map((method, index) =>
+            frame({ id: `wf-${index}`, method, params: {} }),
+          ),
+        ].join(""),
+      );
+
+      // 7 条工作流只读查询无需等待 slow-serial，也无需等待饱和中的 connectionFlow。
+      await vi.waitFor(() => {
+        expect(responses.map((r) => r.id)).toEqual(
+          expect.arrayContaining(WORKFLOW_READ_METHODS.map((_, index) => `wf-${index}`)),
+        );
+      });
+      // 普通串行请求 session/read 仍然严格排在 slow-serial 之后。
+      expect(entered).not.toContain(wcodeProtocolMethods.sessionRead);
+      // connectionFlow 已越过 slow-serial 进入 handler，同时按顺序串行（drained 尚未反超 saturated）。
+      expect(flowStates).toEqual([]);
+
+      flowGate.resolve();
+      await vi.waitFor(() => expect(flowStates).toEqual(["saturated", "drained"]));
+      expect(entered).not.toContain(wcodeProtocolMethods.sessionRead);
+    } finally {
+      flowGate.resolve();
+      serialGate.resolve();
+      input.end();
+      await connection.waitForClose();
+    }
+    expect(entered).toContain(wcodeProtocolMethods.sessionRead);
+  });
+
+  it("drains in-flight concurrent workflow reads cleanly on EOF", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const readGate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const replied: Array<string | number> = [];
+    output.on("data", (chunk: Buffer) => {
+      for (const line of chunk.toString("utf8").trim().split("\n")) {
+        if (line) replied.push((JSON.parse(line) as { id: string | number }).id);
+      }
+    });
+    const connection = new WCodeProtocolNdjsonConnection({
+      input,
+      output,
+      handleMessage: async (message) => {
+        if (!("id" in message) || !("method" in message)) return;
+        entered.resolve();
+        await readGate.promise;
+        return { id: message.id, result: { runs: [] } };
+      },
+    });
+    connection.start();
+    const closed = connection.waitForClose();
+    input.write(frame({ id: "wf-eof", method: V4_METHODS.conversationWorkflowRuns, params: {} }));
+    await entered.promise;
+    input.end();
+    readGate.resolve();
+    await closed;
+    expect(replied).toEqual(["wf-eof"]);
   });
 });

@@ -1,8 +1,10 @@
-import { useEffect, useRef, type CSSProperties } from "react";
+import { memo, useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   BASE_EXPRESSION,
   faceState,
   startFaceMotion,
+  type EyeExpression,
+  type FaceState,
 } from "@/components/workflow-timeline/workflow-face-motion.js";
 export { faceState } from "@/components/workflow-timeline/workflow-face-motion.js";
 import { cn } from "@/components/lib/utils.js";
@@ -42,48 +44,62 @@ export function agentColor(avatarIndex: number | undefined, name: string): strin
   ]!;
 }
 
-const EXPRESSIONS = ["pill", "happy", "sleepy", "focused", "sad", "confused"] as const;
+/**
+ * 按当前激活表情仅渲染单个眼型 `<g>`（Spec 001 AC-008）：
+ * 根因：原先同时在 DOM 中挂载全部 7 套表情（每张脸 ~30 个 SVG 节点），100 并发下制造上万个不可见节点。
+ * 改为仅挂载当前 `expression` 对应的 1 组眼型，静止/等待态亦省略闭眼横胶囊，将单张脸降至 ~6-8 节点。
+ */
+function EyeExpressionGroup({ expression }: { expression: EyeExpression }) {
+  if (expression === "dots") {
+    return (
+      <g data-eye-expression="dots" fill="var(--wf-face-eye)">
+        {[5, 10, 15].map((cx) => (
+          <circle key={cx} cx={cx} cy={10} r={1.5} />
+        ))}
+      </g>
+    );
+  }
+  return (
+    <g data-eye-expression={expression} fill="var(--wf-face-eye)">
+      {[7, 13].map((x, i) => {
+        if (expression === "pill" || expression === "confused") {
+          const short = expression === "confused" && i === 1;
+          return <rect key={x} x={x} y={short ? 8 : 6} width={4} height={short ? 4 : 6} rx={2} />;
+        }
+        const paths = {
+          happy: "M0 11 V8 A2 2 0 0 1 4 8 V11 Z",
+          sleepy: i === 0 ? "M0 8 L4 7 V9 A2 2 0 0 1 0 9 Z" : "M0 7 L4 8 V9 A2 2 0 0 1 0 9 Z",
+          focused: i === 0 ? "M0 6 L4 8 V10 A2 2 0 0 1 0 10 Z" : "M0 8 L4 6 V10 A2 2 0 0 1 0 10 Z",
+          sad: i === 0 ? "M0 8 L4 6 V10 A2 2 0 0 1 0 10 Z" : "M0 6 L4 8 V10 A2 2 0 0 1 0 10 Z",
+        };
+        return <path key={x} transform={`translate(${x} 0)`} d={paths[expression]} />;
+      })}
+    </g>
+  );
+}
 
 // 直接在 20 格内绘制参考眼型；共享左右起点，换脸时保持底部和视线位置。
-function Eyes() {
+function Eyes({
+  expression,
+  showClosedLids,
+}: {
+  expression: EyeExpression;
+  showClosedLids: boolean;
+}) {
   return (
     <g className="wf-face-eyes">
       <g className="wf-face-bounce">
         <g className="wf-face-lids">
-          <g data-eye-expression="dots" fill="var(--wf-face-eye)">
-            {[5, 10, 15].map((cx) => (
-              <circle key={cx} cx={cx} cy={10} r={1.5} />
+          <EyeExpressionGroup expression={expression} />
+        </g>
+        {/* 闭眼单独画横胶囊，避免纵向缩放把端部圆角压成细线；静止/dots 态无眨眼动作可省略。 */}
+        {showClosedLids ? (
+          <g className="wf-face-closed" fill="var(--wf-face-eye)">
+            {[7, 13].map((x) => (
+              <rect key={x} x={x} y={8} width={4} height={2} rx={1} />
             ))}
           </g>
-          {EXPRESSIONS.map((expression) => (
-            <g key={expression} data-eye-expression={expression} fill="var(--wf-face-eye)">
-              {[7, 13].map((x, i) => {
-                if (expression === "pill" || expression === "confused") {
-                  const short = expression === "confused" && i === 1;
-                  return (
-                    <rect key={x} x={x} y={short ? 8 : 6} width={4} height={short ? 4 : 6} rx={2} />
-                  );
-                }
-                const paths = {
-                  happy: "M0 11 V8 A2 2 0 0 1 4 8 V11 Z",
-                  sleepy:
-                    i === 0 ? "M0 8 L4 7 V9 A2 2 0 0 1 0 9 Z" : "M0 7 L4 8 V9 A2 2 0 0 1 0 9 Z",
-                  focused:
-                    i === 0 ? "M0 6 L4 8 V10 A2 2 0 0 1 0 10 Z" : "M0 8 L4 6 V10 A2 2 0 0 1 0 10 Z",
-                  sad:
-                    i === 0 ? "M0 8 L4 6 V10 A2 2 0 0 1 0 10 Z" : "M0 6 L4 8 V10 A2 2 0 0 1 0 10 Z",
-                };
-                return <path key={x} transform={`translate(${x} 0)`} d={paths[expression]} />;
-              })}
-            </g>
-          ))}
-        </g>
-        {/* 闭眼单独画横胶囊，避免纵向缩放把端部圆角压成细线。 */}
-        <g className="wf-face-closed" fill="var(--wf-face-eye)">
-          {[7, 13].map((x) => (
-            <rect key={x} x={x} y={8} width={4} height={2} rx={1} />
-          ))}
-        </g>
+        ) : null}
       </g>
     </g>
   );
@@ -141,7 +157,7 @@ export function AgentResultBadge({ result }: { result: AgentResult }) {
   );
 }
 
-export function WorkflowAgentFace({
+export const WorkflowAgentFace = memo(function WorkflowAgentFace({
   avatarIndex,
   className,
   name,
@@ -166,24 +182,41 @@ export function WorkflowAgentFace({
 }) {
   const ref = useRef<SVGSVGElement>(null);
   const badgeResult = result ?? (showCompletionMark ? "completed" : undefined);
+  const isStatic = Boolean(badgeResult) || motionPaused;
   const state = idle ? "idle" : faceState(status);
+  const baseExpression = BASE_EXPRESSION[state];
+  const [motionExpression, setMotionExpression] = useState<{
+    state: FaceState;
+    expression: EyeExpression;
+  } | null>(null);
+  const activeExpression =
+    !isStatic && motionExpression?.state === state ? motionExpression.expression : baseExpression;
+
   useEffect(() => {
     const face = ref.current;
     if (!face) return;
-    if (!badgeResult && !motionPaused) return startFaceMotion(face, state);
+    if (!isStatic) {
+      return startFaceMotion(face, state, (expression) => {
+        setMotionExpression((previous) =>
+          previous?.state === state && previous.expression === expression
+            ? previous
+            : { state, expression },
+        );
+      });
+    }
     // 旧动画 cleanup 会写回旧表情；静止态必须在清理后恢复当前结果，避免结束后仍显示运行/等待脸。
     face.dataset.expression = BASE_EXPRESSION[state];
     face.dataset.motion = "idle";
     face.style.removeProperty("--wf-face-x");
     face.style.removeProperty("--wf-face-y");
-  }, [state, badgeResult, motionPaused]);
+  }, [isStatic, state]);
   const style = { "--wf-face-body": color ?? agentColor(avatarIndex, name) } as CSSProperties;
   return (
     <svg
       aria-hidden
       className={cn("wf-face overflow-visible", className)}
       data-face-state={state}
-      data-expression={BASE_EXPRESSION[state]}
+      data-expression={activeExpression}
       data-motion="idle"
       data-subagent-avatar
       ref={ref}
@@ -202,14 +235,21 @@ export function WorkflowAgentFace({
         paintOrder="stroke fill"
         vectorEffect="non-scaling-stroke"
       />
-      <Eyes />
+      <Eyes
+        expression={activeExpression}
+        showClosedLids={!isStatic && activeExpression !== "dots"}
+      />
       {badgeResult ? <AgentResultBadge result={badgeResult} /> : null}
     </svg>
   );
-}
+});
 
 /** 集合入口不代表单个代理，使用同款静态中性头像。 */
-export function SubagentCollectionIcon({ className }: { className?: string }) {
+export const SubagentCollectionIcon = memo(function SubagentCollectionIcon({
+  className,
+}: {
+  className?: string;
+}) {
   return (
     <WorkflowAgentFace
       avatarIndex={undefined}
@@ -220,4 +260,4 @@ export function SubagentCollectionIcon({ className }: { className?: string }) {
       className={className}
     />
   );
-}
+});

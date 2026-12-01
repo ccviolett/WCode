@@ -7629,6 +7629,12 @@ const enUS: Record<string, string> = {
   "chat.toolCall.workflow.run.actor.notStarted.title": "Not started yet",
   "chat.toolCall.workflow.run.actor.notStarted.body":
     "This subagent has not been asked anything yet. The transcript appears here as soon as its first step is dispatched.",
+  // Spec 001 UX-002: distinguish slot/backoff waiting from truly unstarted pending steps.
+  "chat.toolCall.workflow.run.actor.queued.title": "Waiting for a slot",
+  "chat.toolCall.workflow.run.actor.queued.body":
+    "This subagent is queued and waiting for an available concurrency slot. The transcript will appear here automatically once its first step is dispatched.",
+  "chat.toolCall.workflow.run.waiting.slot": "Waiting for slot",
+  "chat.toolCall.workflow.run.waiting.backoff": "Waiting (backoff)",
   "chat.toolCall.workflow.run.event.runStarted": "Run started",
   "chat.toolCall.workflow.run.event.actorCreated": "Subagent created",
   "chat.toolCall.workflow.run.event.nodeQueued": "Queued",

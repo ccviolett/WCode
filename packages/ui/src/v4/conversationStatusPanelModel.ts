@@ -193,6 +193,104 @@ function buildPlanModel(plan: PlanState | null | undefined) {
  *   这条兜底的全部理由是：**cancel 入口在任何偏斜下都不许消失**；因此降级行只收 running
  *   的 work——既没有 run、work 也已结束的那条没有任何可操作的东西，显示它就是一条死行。
  */
+interface CachedWorkflowRunStatusDerivation {
+  readonly settled: number;
+  readonly total: number;
+  readonly phases: SessionWorkflowPhaseSummary[];
+}
+
+const workflowRunStatusDerivationCache = new WeakMap<
+  WorkflowRunState,
+  CachedWorkflowRunStatusDerivation
+>();
+
+/**
+ * 按不可变 `WorkflowRunState` 引用缓存步数与阶段推导（Spec 001 AC-010）：
+ * 100 并发下单个 run 推进时，其余 99 条 run 直接 O(1) 复用缓存结果，不再重复遍历节点。
+ */
+function getCachedWorkflowRunDerivation(run: WorkflowRunState): CachedWorkflowRunStatusDerivation {
+  let cached = workflowRunStatusDerivationCache.get(run);
+  if (!cached) {
+    const steps = workflowRunStepCounts(run);
+    cached = {
+      settled: steps.settled,
+      total: steps.total,
+      phases: deriveSessionWorkflowPhases(run),
+    };
+    workflowRunStatusDerivationCache.set(run, cached);
+  }
+  return cached;
+}
+
+export interface ActivityAvatarCandidate {
+  readonly id: string;
+  readonly name: string;
+  readonly status: "running" | "done" | "failed" | undefined;
+  readonly result: "completed" | "stopped" | "failed" | undefined;
+  readonly color?: string;
+}
+
+/**
+ * 单遍 O(N) 选出状态胶囊展示的 Top-K（默认 3）子代理头像，并在集齐 K 个运行中头像时提前退出（Spec 001 AC-010）。
+ *
+ * 根因：旧实现先将全部 100+ run × actor 展平进大 Map 再做两次全量 O(A log A) 排序。
+ * 这里使用三桶（running / waiting / ended）单遍收集与去重，严格保留既有优先级与展示顺序：
+ * - 占名额优先级：运行中（result 缺席且 status === "running"）> 等待中（result 缺席）> 已结束（result 在场）；
+ * - 最终展示顺序：已结束在左，进行中在右，同组保持输入序。
+ */
+export function selectTopActivityAvatars(
+  candidates: Iterable<ActivityAvatarCandidate>,
+  limit = 3,
+): [string, Omit<ActivityAvatarCandidate, "id">][] {
+  if (limit <= 0) return [];
+  const seen = new Set<string>();
+  const running: [string, Omit<ActivityAvatarCandidate, "id">][] = [];
+  const waiting: [string, Omit<ActivityAvatarCandidate, "id">][] = [];
+  const ended: [string, Omit<ActivityAvatarCandidate, "id">][] = [];
+
+  for (const candidate of candidates) {
+    if (seen.has(candidate.id)) continue;
+    seen.add(candidate.id);
+    const entry: [string, Omit<ActivityAvatarCandidate, "id">] = [
+      candidate.id,
+      {
+        name: candidate.name,
+        status: candidate.status,
+        result: candidate.result,
+        ...(candidate.color === undefined ? {} : { color: candidate.color }),
+      },
+    ];
+    if (candidate.result === undefined) {
+      if (candidate.status === "running") {
+        running.push(entry);
+        if (running.length >= limit) break;
+      } else if (waiting.length < limit) {
+        waiting.push(entry);
+      }
+    } else if (ended.length < limit) {
+      ended.push(entry);
+    }
+  }
+
+  const picked: [string, Omit<ActivityAvatarCandidate, "id">][] = [];
+  for (const bucket of [running, waiting, ended]) {
+    for (const item of bucket) {
+      if (picked.length >= limit) break;
+      picked.push(item);
+    }
+    if (picked.length >= limit) break;
+  }
+
+  // 占位优先级不等于展示顺序：选定后完成/结束在左、进行中在右。
+  const endedLeft: [string, Omit<ActivityAvatarCandidate, "id">][] = [];
+  const activeRight: [string, Omit<ActivityAvatarCandidate, "id">][] = [];
+  for (const item of picked) {
+    if (item[1].result !== undefined) endedLeft.push(item);
+    else activeRight.push(item);
+  }
+  return [...endedLeft, ...activeRight];
+}
+
 function buildRunningWorkflowRuns(
   runs: readonly WorkflowRunState[] | undefined,
   workflowWorkByWorkId: ReadonlyMap<string, BackgroundWorkSummary>,
@@ -205,15 +303,15 @@ function buildRunningWorkflowRuns(
     if (run.status !== "pending" && run.status !== "running") continue;
     const work = workflowWorkByWorkId.get(run.runId);
     if (work) joinedWorkIds.add(run.runId);
-    // 计数与聊天紧凑卡同源（唯一实现在 @wcode/shared 的 workflowRunStepCounts：表内 + 表外）。
-    const steps = workflowRunStepCounts(run);
+    // 计数与阶段推导按 run 对象引用 WeakMap 缓存，避免百并发下每帧重复扫描未变更 run。
+    const derived = getCachedWorkflowRunDerivation(run);
     rows.push({
       runId: run.runId,
       ...(run.toolCallId ? { toolCallId: run.toolCallId } : {}),
       status: run.status,
-      nodesSettled: steps.settled,
-      nodesTotal: steps.total,
-      phases: deriveSessionWorkflowPhases(run),
+      nodesSettled: derived.settled,
+      nodesTotal: derived.total,
+      phases: derived.phases,
       ...(run.currentPhase === undefined ? {} : { currentPhase: run.currentPhase }),
       ...(work ? { title: work.title, startedAt: work.startedAt } : {}),
       ...(work?.status === "running"

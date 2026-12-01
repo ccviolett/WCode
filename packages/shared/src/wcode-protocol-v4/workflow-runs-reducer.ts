@@ -43,6 +43,7 @@ import {
   workflowArtifactSummary,
 } from "./workflow-runs-artifacts.js";
 import {
+  boundWorkflowRunsByStatus,
   countUnlistedInstance,
   discountUnlistedInstance,
   evictForEntryBudget,
@@ -163,14 +164,13 @@ export function reduceWorkflowRunsState(
   const runs = existing
     ? prior.runs.map((run) => (run.runId === runId ? next : run))
     : [...prior.runs, next];
-  // 最近 ~8 个，按最旧淘汰。终态 run 的完整事实仍在 journal（详情页经事件日志 query 可取）。
+  // Bugfix(Spec 001 / AC-001)：改用状态感知 FIFO 淘汰替代盲目 `slice(-maxRuns)`，
+  // 活跃 run 在达到 maxActiveRuns(128) 前永不被淘汰，终态 run 独立受 maxTerminalRuns(8) 约束；
+  // 终态完整事实仍在 journal（详情页经事件日志 query 可取）。
   // 这两条**跨 run** 的界用的是真常量，不走 `limits` 注入口：后者只为把单条 run 的表压小，
   // 而 run 条数与条目预算跟被注入的那些规则无关。
-  const bounded =
-    runs.length > WORKFLOW_RUNS_LIMITS.maxRuns
-      ? runs.slice(runs.length - WORKFLOW_RUNS_LIMITS.maxRuns)
-      : runs;
-  // 条目预算在条数之后再收一道：8 条满界的 run 加起来离快照上限太近（workflow-runs-caps.ts）。
+  const bounded = boundWorkflowRunsByStatus(runs, runId);
+  // 条目预算在条数之后再收一道：超预算时先摘要化最旧终态 run，再按需淘汰最旧终态 run（workflow-runs-caps.ts）。
   return { revision: prior.revision + 1, runs: evictForEntryBudget(bounded, runId) };
 }
 

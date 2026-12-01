@@ -32,7 +32,7 @@ import {
   type RunSettlement,
   type ValidateFn,
 } from "@wcode/dynamic-workflow";
-import { runWorkflowScript } from "@wcode/dynamic-workflow-runtime";
+import { resolveWorkflowSandboxMode, runWorkflowScript } from "@wcode/dynamic-workflow-runtime";
 import { createJournalSequenceCapture } from "./dynamic-workflow-run-sequence-capture.js";
 import type { CompiledHole } from "./dynamic-workflow-run-holes.js";
 import { toProgressPayload } from "./dynamic-workflow-run-progress-payload.js";
@@ -176,7 +176,10 @@ export function launchDynamicWorkflowRun(
     signal,
     toolCallId,
   } = input;
-  const childSpawn = dynamicWorkflowChildSpawn();
+  // 默认每 run 独占 worker_thread 沙箱（内存直传、免写 .mjs）；仅当显式设置
+  // WCODE_DWF_SANDBOX_MODE=process 时才回退 OS 子进程并按 SEA 探测构造 childSpawn。
+  const sandboxMode = resolveWorkflowSandboxMode();
+  const childSpawn = sandboxMode === "process" ? dynamicWorkflowChildSpawn() : undefined;
   // 本 run 自己上界的**第二个**执行点（docs/dynamic-workflow/concurrency.md「Two enforcement
   // points」）：调度器管「还能不能再派一个 ask」，闸门管「已经在跑的那些下一次请求能不能发出去」。
   // 起点就是这次启动的 caps（submit 是钳过的请求值，resume 是 journal 行里的那一份），所以一个
@@ -379,7 +382,8 @@ export function launchDynamicWorkflowRun(
     askSpecs: compiled.askSpecs,
     sitePhases: compiled.sitePhases,
     caps,
-    // SEA 下必须换 spawn 策略，非 SEA 一律不传。
+    sandboxMode,
+    // 仅 process 降级路径且处于 SEA 下才传 argsPrefix；默认 worker_thread 路径不 spawn 子进程。
     ...(childSpawn === undefined ? {} : { childSpawn }),
     cwd,
     lowered: compiled.lowered,

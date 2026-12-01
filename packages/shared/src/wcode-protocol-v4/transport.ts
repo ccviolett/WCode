@@ -724,8 +724,12 @@ export const v4ConversationWorkflowRunsParamsSchema = z
   .object({
     workspace: v4ColdResumeWorkspaceSchema,
     sessionId: z.string().min(1),
-    /** 返回条数上限；缺省与钳制在 CLI 侧（枚举面有界，绝不无界扫库）。 */
-    limit: z.number().int().positive().max(64).optional(),
+    /**
+     * 返回条数上限；缺省与钳制在 CLI 侧（枚举面有界，绝不无界扫库）。
+     * Bugfix(Spec 001 / AC-009)：原 `.max(64)` 会拒收 100+ 并发目录查询（UI `136` / CLI `256`），
+     * 抬升至 `256` 与 CLI `MAX_LIST_RUNS_LIMIT` 对齐。
+     */
+    limit: z.number().int().positive().max(256).optional(),
   })
   .strict();
 export type V4ConversationWorkflowRunsParams = z.infer<

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   InMemorySessionEventStore,
   SessionEventType,
+  WORKFLOW_PROGRESS_RETENTION_LIMIT,
   type SessionEvent,
   type SessionEventStorePort,
   type SessionId,
@@ -265,5 +266,101 @@ describe("InMemorySessionEventStore · model_request 元数据瘦身", () => {
     expect(requests.map((e) => (e.payload as { messages: unknown[] }).messages.length)).toEqual([
       4, 6,
     ]);
+  });
+});
+
+describe("InMemorySessionEventStore · DynamicWorkflowRunProgress 有界保留 (AC-013)", () => {
+  function progressEvent(
+    sessionId: string,
+    runId: string,
+    eventType: string,
+    progressSeq: number,
+  ): SessionEvent {
+    const base = event(sessionId, SessionEventType.DynamicWorkflowRunProgress);
+    return {
+      ...base,
+      payload: {
+        runId,
+        toolCallId: `tc-${runId}`,
+        sequence: progressSeq,
+        eventType,
+        payload: {},
+      },
+    } as unknown as SessionEvent;
+  }
+
+  it("默认按 512 条上界裁剪高频工作流进度，非进度事件保留且序号严格单调不回退", async () => {
+    const store = new InMemorySessionEventStore();
+    await store.append(event(S, SessionEventType.SessionCreated));
+    const totalProgress = 1_200;
+    for (let i = 0; i < totalProgress; i += 1) {
+      await store.append(progressEvent(S, "run-active", "node-progress", i));
+    }
+    await store.append(event(S, SessionEventType.TurnStarted, "t1"));
+
+    const retained = await store.getEvents(S);
+    const retainedProgress = retained.filter(
+      (e) => e.type === SessionEventType.DynamicWorkflowRunProgress,
+    );
+    expect(retainedProgress).toHaveLength(WORKFLOW_PROGRESS_RETENTION_LIMIT);
+    // 保留最新滑动尾，且顺序严格递增。
+    expect(retainedProgress[0]?.sequenceNumber).toBe(
+      1 + totalProgress - WORKFLOW_PROGRESS_RETENTION_LIMIT + 1,
+    );
+    expect(retainedProgress.at(-1)?.sequenceNumber).toBe(1 + totalProgress);
+    const retainedSeqs = retained.map((e) => e.sequenceNumber);
+    expect(retainedSeqs).toEqual([...retainedSeqs].sort((a, b) => a - b));
+    expect(retained[0]?.type).toBe(SessionEventType.SessionCreated);
+    expect(retained.at(-1)?.type).toBe(SessionEventType.TurnStarted);
+
+    // 序号计数器绝不回退。
+    expect(await store.getLatestSequenceNumber(S)).toBe(totalProgress + 2);
+    const next = await store.append(event(S, SessionEventType.ModelComplete, "t1"));
+    expect(next.sequenceNumber).toBe(totalProgress + 3);
+    expect(store.getStats()).toMatchObject({
+      sessions: 1,
+      evictedEvents: totalProgress - WORKFLOW_PROGRESS_RETENTION_LIMIT,
+    });
+  });
+
+  it("超限时优先整 run 淘汰已结算 run，避免冷回放因半截进度事件错误排除 SQLite 回放", async () => {
+    const store = new InMemorySessionEventStore({ maxWorkflowProgressEvents: 6 });
+    // run-old 共 4 条并已 run-settled；run-live 共 5 条仍在运行。
+    await store.append(progressEvent(S, "run-old", "run-started", 0));
+    await store.append(progressEvent(S, "run-old", "node-queued", 1));
+    await store.append(progressEvent(S, "run-old", "node-settled", 2));
+    await store.append(progressEvent(S, "run-old", "run-settled", 3));
+    for (let i = 0; i < 5; i += 1) {
+      await store.append(
+        progressEvent(S, "run-live", i === 0 ? "run-started" : "node-progress", i),
+      );
+    }
+
+    const retained = await store.getEvents(S);
+    const runIds = new Set(
+      retained.map((e) => (e.payload as { runId?: string }).runId).filter(Boolean),
+    );
+    expect(runIds).toEqual(new Set(["run-live"]));
+    expect(retained).toHaveLength(5);
+    expect(store.getStats().evictedEvents).toBe(4);
+  });
+
+  it("unbounded 模式不淘汰 DynamicWorkflowRunProgress，pruneTransientEvents 会压实待压实进度", async () => {
+    const unbounded = new InMemorySessionEventStore({ retention: "unbounded" });
+    for (let i = 0; i < 600; i += 1) {
+      await unbounded.append(progressEvent(S, "run-1", "node-progress", i));
+    }
+    expect(await unbounded.getEvents(S)).toHaveLength(600);
+    expect(unbounded.getStats().evictedEvents).toBe(0);
+
+    const bounded = new InMemorySessionEventStore({ maxWorkflowProgressEvents: 10 });
+    for (let i = 0; i < 15; i += 1) {
+      await bounded.append(progressEvent(S, "run-2", "node-progress", i));
+    }
+    expect(bounded.pruneTransientEvents()).toBe(5);
+    expect(await bounded.getEvents(S)).toHaveLength(10);
+    expect(() => new InMemorySessionEventStore({ maxWorkflowProgressEvents: -1 })).toThrow(
+      RangeError,
+    );
   });
 });

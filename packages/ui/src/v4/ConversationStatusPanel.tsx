@@ -22,6 +22,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   createLucideIcon,
   ArrowRightIcon,
@@ -64,6 +65,10 @@ import { GitStatusRepositoryContext } from "@/hooks/useGitRepository.js";
 import { Button } from "@/components/ui/button.js";
 import { ScrollFadeViewport } from "@/components/ui/scroll-fade-viewport.js";
 import { useNowTicker } from "@/components/workflow-graph/use-now-ticker.js";
+import {
+  workflowRunWaitingReason,
+  workflowWaitingReasonMessageId,
+} from "@/components/workflow-graph/run-status.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { formatBackgroundTaskElapsedLabel } from "@/BackgroundTaskElapsedLabel.js";
 import { GitActionMenu } from "@/GitActionMenu.js";
@@ -77,16 +82,25 @@ import type {
 } from "@/lib/workspaceSidePane.js";
 import {
   buildConversationStatusPanelModel,
+  selectTopActivityAvatars,
+  type ActivityAvatarCandidate,
   type ConversationStatusPanelRunningSubagent,
   type ConversationStatusPanelModel,
   type ConversationStatusPanelWorkflowRun,
 } from "@/v4/conversationStatusPanelModel.js";
 import type { ConversationStatusPanelWorkflowRunTarget } from "@/v4/conversationStatusPanelModel.js";
 import { workflowRunOpenTarget } from "@/v4/conversationStatusPanelModel.js";
+import { getWorkflowRunsIndex } from "@/v4/workflowRunCardJoin.js";
 import {
   buildConversationGoalIterationSummaries,
   getConversationGoalElapsedSeconds,
 } from "@/v4/conversationGoalSummaryModel.js";
+
+/** 状态浮层单行最多展示 6 张子代理头像，超出部分折叠为 `+N`（Spec 001 AC-010）。 */
+const MAX_STATUS_ROW_ACTOR_FACES = 6;
+/** 活动浮层超过该条目数时启用虚拟滚动，避免百并发下一次性挂载上百条行节点。 */
+const ACTIVITY_LIST_VIRTUALIZE_THRESHOLD = 16;
+const ACTIVITY_ROW_ESTIMATE_PX = 68;
 
 // 当前图标库没有 MonitorActivity；用单个 SVG 描边，避免叠加图标的背景遮住显示器轮廓。
 const MonitorActivityIcon = createLucideIcon("MonitorActivity", [
@@ -696,18 +710,18 @@ function WorkflowRunLamp({ status }: { status: "pending" | "running" }) {
 }
 
 // 活动行按标题、头像、耗时与操作分层，避免悬停时用停止按钮遮住耗时。
-function WorkflowRunRow({
+const WorkflowRunRow = memo(function WorkflowRunRow({
   now,
   onCancelBackgroundWork,
   onOpenWorkflowRun,
   run,
-  actors,
+  liveRun,
 }: {
   now: number;
   onCancelBackgroundWork?: (workId: string) => void;
   onOpenWorkflowRun?: (target: ConversationStatusPanelWorkflowRunTarget) => void;
   run: ConversationStatusPanelWorkflowRun;
-  actors?: WorkflowRunState["actors"];
+  liveRun?: WorkflowRunState;
 }) {
   const { intl } = useWCodeIntl();
   const openTarget = onOpenWorkflowRun ? workflowRunOpenTarget(run) : null;
@@ -715,6 +729,16 @@ function WorkflowRunRow({
     workflowRunDisplayName(run) ??
     intl.formatMessage({ id: "chat.toolCall.workflow.fallbackName" });
   const canStop = Boolean(run.workId && run.cancellable !== false && onCancelBackgroundWork);
+  const actors = liveRun?.actors;
+  const visibleActors =
+    actors && actors.length > MAX_STATUS_ROW_ACTOR_FACES
+      ? actors.slice(0, MAX_STATUS_ROW_ACTOR_FACES)
+      : actors;
+  const overflowActorsCount =
+    actors && actors.length > MAX_STATUS_ROW_ACTOR_FACES
+      ? actors.length - MAX_STATUS_ROW_ACTOR_FACES
+      : 0;
+  const waitingReason = workflowRunWaitingReason(liveRun);
   return (
     <li
       data-testid={run.workId ? testId(TID_V4_BACKGROUND_WORK_ITEM, run.workId) : undefined}
@@ -739,9 +763,9 @@ function WorkflowRunRow({
       </span>
       <div className="pointer-events-none relative z-[1] flex min-w-0 flex-1 flex-col gap-1.5">
         <span className="line-clamp-2 text-ui-base leading-5 text-foreground">{displayName}</span>
-        {actors?.length ? (
+        {visibleActors?.length ? (
           <span className="flex flex-wrap items-center gap-2">
-            {actors.map((actor) => (
+            {visibleActors.map((actor) => (
               <WorkflowAgentFace
                 key={`${actor.siteId}:${actor.ordinal}`}
                 avatarIndex={undefined}
@@ -757,6 +781,14 @@ function WorkflowRunRow({
                 className="size-4 min-h-4! min-w-4!"
               />
             ))}
+            {overflowActorsCount > 0 ? (
+              <span
+                className="font-mono text-ui-xs tabular-nums text-foreground-subtlest"
+                data-testid="workflow-row-actors-overflow"
+              >
+                +{overflowActorsCount}
+              </span>
+            ) : null}
           </span>
         ) : null}
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
@@ -768,6 +800,14 @@ function WorkflowRunRow({
               )}
             </span>
           ) : null}
+          {waitingReason ? (
+            <span
+              className="text-ui-sm text-foreground-subtlest"
+              data-workflow-waiting-reason={waitingReason}
+            >
+              {intl.formatMessage({ id: workflowWaitingReasonMessageId(waitingReason) })}
+            </span>
+          ) : null}
           {canStop && run.workId ? (
             <RunningWorkCancelButton workId={run.workId} onCancel={onCancelBackgroundWork} />
           ) : null}
@@ -775,7 +815,7 @@ function WorkflowRunRow({
       </div>
     </li>
   );
-}
+});
 
 function SubagentStatusSection({
   timersPaused = false,
@@ -968,6 +1008,14 @@ function EndedActivityItem({
   onOpen?: () => void;
 }) {
   const { intl } = useWCodeIntl();
+  const visibleActors =
+    actors && actors.length > MAX_STATUS_ROW_ACTOR_FACES
+      ? actors.slice(0, MAX_STATUS_ROW_ACTOR_FACES)
+      : actors;
+  const overflowActorsCount =
+    actors && actors.length > MAX_STATUS_ROW_ACTOR_FACES
+      ? actors.length - MAX_STATUS_ROW_ACTOR_FACES
+      : 0;
   return (
     <li
       data-activity-result={result}
@@ -984,9 +1032,9 @@ function EndedActivityItem({
       <span className="pointer-events-none relative mt-0.5 size-4 shrink-0">{icon}</span>
       <div className="pointer-events-none relative flex min-w-0 flex-1 flex-col gap-1.5">
         <span className="line-clamp-2 text-ui-base leading-5">{title}</span>
-        {actors?.length ? (
-          <span className="flex flex-wrap gap-2">
-            {actors.map((actor) => (
+        {visibleActors?.length ? (
+          <span className="flex flex-wrap items-center gap-2">
+            {visibleActors.map((actor) => (
               <WorkflowAgentFace
                 key={`${actor.siteId}:${actor.ordinal}`}
                 avatarIndex={undefined}
@@ -996,6 +1044,14 @@ function EndedActivityItem({
                 className="size-4 min-h-4! min-w-4!"
               />
             ))}
+            {overflowActorsCount > 0 ? (
+              <span
+                className="font-mono text-ui-xs tabular-nums text-foreground-subtlest"
+                data-testid="workflow-row-actors-overflow"
+              >
+                +{overflowActorsCount}
+              </span>
+            ) : null}
           </span>
         ) : null}
         {/* 结束摘要可能沿用启动描述，和标题相同时不重复展示；保留不同摘要的原文。 */}
@@ -1018,10 +1074,383 @@ function EndedActivityItem({
   );
 }
 
+type ActivityPopoverEntry =
+  | { kind: "running-bash"; id: string; startedAt?: number; work: BackgroundWorkSummary }
+  | {
+      kind: "running-workflow";
+      id: string;
+      startedAt?: number;
+      run: ConversationStatusPanelWorkflowRun;
+    }
+  | {
+      kind: "running-agent";
+      id: string;
+      startedAt?: number;
+      agent: ConversationStatusPanelRunningSubagent;
+    }
+  | { kind: "ended-bash"; id: string; work: BackgroundWorkSummary }
+  | { kind: "ended-workflow"; id: string; run: WorkflowRunState }
+  | {
+      kind: "ended-agent";
+      id: string;
+      agent: NonNullable<SubagentProjectionState["ended"]>[number];
+    };
+
+const VirtualizedActivityList = memo(function VirtualizedActivityList({
+  entries,
+  renderEntry,
+  scrollElement,
+}: {
+  entries: readonly ActivityPopoverEntry[];
+  renderEntry: (entry: ActivityPopoverEntry) => ReactNode;
+  scrollElement: HTMLDivElement;
+}) {
+  const virtualizer = useVirtualizer({
+    count: entries.length,
+    getScrollElement: () => scrollElement,
+    estimateSize: () => ACTIVITY_ROW_ESTIMATE_PX,
+    overscan: 6,
+  });
+
+  const virtualItems = virtualizer.getVirtualItems();
+  if (virtualItems.length === 0) {
+    // 兼容零高度容器（如 jsdom 单测）：退回首批条目渲染。
+    return (
+      <>
+        {entries.slice(0, ACTIVITY_LIST_VIRTUALIZE_THRESHOLD).map((entry) => (
+          <ul key={entry.id} data-activity-id={entry.id}>
+            {renderEntry(entry)}
+          </ul>
+        ))}
+      </>
+    );
+  }
+
+  return (
+    <div
+      style={{
+        height: virtualizer.getTotalSize(),
+        position: "relative",
+        width: "100%",
+      }}
+    >
+      {virtualItems.map((virtualItem) => {
+        const entry = entries[virtualItem.index]!;
+        return (
+          <div
+            key={entry.id}
+            ref={virtualizer.measureElement}
+            data-index={virtualItem.index}
+            style={{
+              left: 0,
+              position: "absolute",
+              top: 0,
+              transform: `translateY(${virtualItem.start}px)`,
+              width: "100%",
+            }}
+          >
+            <ul data-activity-id={entry.id}>{renderEntry(entry)}</ul>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+/**
+ * 活动胶囊展开后的明细列表（Spec 001 AC-010）：
+ * 仅在胶囊打开时挂载，折叠态零排序、零 JSX 构建、零 1Hz 计时重绘；
+ * 展开后以 O(1) Map 查找关联对象，并在长列表（> 16 条）时启用虚拟滚动。
+ */
+const ActivityPopoverList = memo(function ActivityPopoverList({
+  backgroundWorksById,
+  endedAgents,
+  endedRuns,
+  endedWorks,
+  onCancelBackgroundWork,
+  onOpenBackgroundBash,
+  onOpenSubagentSession,
+  onOpenWorkflowRun,
+  onStopSubagent,
+  parentSessionId,
+  pendingSubagentStops,
+  rootSessionId,
+  runningBashWorks,
+  runningSubagentWorks,
+  runningWorkflowRuns,
+  timersPaused,
+  workflowRunsById,
+}: {
+  backgroundWorksById: ReadonlyMap<string, BackgroundWorkSummary>;
+  endedAgents: readonly NonNullable<SubagentProjectionState["ended"]>[number][];
+  endedRuns: readonly WorkflowRunState[];
+  endedWorks: readonly BackgroundWorkSummary[];
+  onCancelBackgroundWork?: (workId: string) => void;
+  onOpenBackgroundBash?: (work: BackgroundWorkSummary) => void;
+  onOpenSubagentSession?: (request: OpenSubagentSideTabRequest) => void;
+  onOpenWorkflowRun?: (target: ConversationStatusPanelWorkflowRunTarget) => void;
+  onStopSubagent?: (control: { taskId: string; executionId: string }) => void;
+  parentSessionId?: string;
+  pendingSubagentStops?: ReadonlySet<string>;
+  rootSessionId?: string;
+  runningBashWorks: readonly BackgroundWorkSummary[];
+  runningSubagentWorks: readonly ConversationStatusPanelRunningSubagent[];
+  runningWorkflowRuns: readonly ConversationStatusPanelWorkflowRun[];
+  timersPaused?: boolean;
+  workflowRunsById: ReadonlyMap<string, WorkflowRunState>;
+}) {
+  const { intl } = useWCodeIntl();
+  const presentation = useToolPresentationCapabilities();
+  const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
+  const now = useNowTicker(
+    !timersPaused && runningBashWorks.length + runningWorkflowRuns.length > 0,
+  );
+
+  const entries = useMemo<ActivityPopoverEntry[]>(() => {
+    const activeEntries: Extract<
+      ActivityPopoverEntry,
+      { kind: "running-bash" | "running-workflow" | "running-agent" }
+    >[] = [
+      ...runningBashWorks.map((work) => ({
+        kind: "running-bash" as const,
+        id: `bash:${work.workId}`,
+        startedAt: work.startedAt,
+        work,
+      })),
+      ...runningWorkflowRuns.map((run) => ({
+        kind: "running-workflow" as const,
+        id: `workflow:${run.runId}`,
+        startedAt: run.startedAt,
+        run,
+      })),
+      ...runningSubagentWorks.map((agent) => ({
+        kind: "running-agent" as const,
+        id: `agent:${agent.childSessionId}`,
+        startedAt: agent.startedAt,
+        agent,
+      })),
+    ];
+    activeEntries.sort(
+      (a, b) =>
+        (a.startedAt ?? Number.MAX_SAFE_INTEGER) - (b.startedAt ?? Number.MAX_SAFE_INTEGER) ||
+        a.id.localeCompare(b.id),
+    );
+    return [
+      ...activeEntries,
+      ...endedWorks.map((work) => ({
+        kind: "ended-bash" as const,
+        id: `bash:${work.workId}`,
+        work,
+      })),
+      ...endedRuns.map((run) => ({
+        kind: "ended-workflow" as const,
+        id: `workflow:${run.runId}`,
+        run,
+      })),
+      ...endedAgents.map((agent) => ({
+        kind: "ended-agent" as const,
+        id: `agent:${agent.childSessionId}`,
+        agent,
+      })),
+    ];
+  }, [
+    endedAgents,
+    endedRuns,
+    endedWorks,
+    runningBashWorks,
+    runningSubagentWorks,
+    runningWorkflowRuns,
+  ]);
+
+  const renderEntry = useCallback(
+    (entry: ActivityPopoverEntry): ReactNode => {
+      switch (entry.kind) {
+        case "running-bash":
+          return (
+            <RunningStatusItem
+              work={entry.work}
+              now={now}
+              onOpenBackgroundBash={onOpenBackgroundBash}
+              onCancelBackgroundWork={onCancelBackgroundWork}
+            />
+          );
+        case "running-workflow":
+          return (
+            <WorkflowRunRow
+              run={entry.run}
+              liveRun={workflowRunsById.get(entry.run.runId)}
+              now={now}
+              onOpenWorkflowRun={onOpenWorkflowRun}
+              onCancelBackgroundWork={onCancelBackgroundWork}
+            />
+          );
+        case "running-agent":
+          return (
+            <SubagentStatusSection
+              timersPaused={timersPaused}
+              subagents={[entry.agent]}
+              parentSessionId={parentSessionId}
+              rootSessionId={rootSessionId}
+              onStopSubagent={onStopSubagent}
+              pendingSubagentStops={pendingSubagentStops}
+              onOpenSubagentSession={onOpenSubagentSession}
+            />
+          );
+        case "ended-bash": {
+          const { work } = entry;
+          const result: ActivityResult =
+            work.status === "failed"
+              ? "failed"
+              : work.status === "cancelled"
+                ? "stopped"
+                : "completed";
+          return (
+            <EndedActivityItem
+              title={work.title}
+              summary={work.resultSummary}
+              result={result}
+              icon={<SquareTerminalIcon className="size-4" />}
+              startedAt={work.startedAt}
+              endedAt={work.endedAt}
+              onOpen={onOpenBackgroundBash ? () => onOpenBackgroundBash(work) : undefined}
+            />
+          );
+        }
+        case "ended-workflow": {
+          const { run } = entry;
+          const work = backgroundWorksById.get(run.runId);
+          const result: ActivityResult =
+            run.status === "errored"
+              ? "failed"
+              : run.status === "stopped"
+                ? "stopped"
+                : "completed";
+          const title =
+            work?.title && work.title !== run.runId
+              ? work.title
+              : intl.formatMessage({ id: "chat.toolCall.workflow.fallbackName" });
+          return (
+            <EndedActivityItem
+              title={title}
+              result={result}
+              summary={run.error || run.resultPreview}
+              icon={
+                <span
+                  className={cn(
+                    "mt-1 block size-1.5 rounded-full",
+                    result === "completed"
+                      ? "bg-success"
+                      : result === "failed"
+                        ? "bg-destructive"
+                        : "bg-foreground-subtle",
+                  )}
+                />
+              }
+              actors={run.actors}
+              startedAt={work?.startedAt}
+              endedAt={work?.endedAt}
+              onOpen={
+                run.toolCallId && onOpenWorkflowRun
+                  ? () =>
+                      onOpenWorkflowRun({
+                        runId: run.runId,
+                        toolCallId: run.toolCallId!,
+                        workflowName: title,
+                      })
+                  : undefined
+              }
+            />
+          );
+        }
+        case "ended-agent": {
+          const { agent } = entry;
+          const configuredColor = presentation.agentColor?.(agent.subagentType);
+          const result: ActivityResult =
+            agent.status === "failed"
+              ? "failed"
+              : agent.status === "cancelled"
+                ? "stopped"
+                : "completed";
+          return (
+            <EndedActivityItem
+              title={agent.title}
+              result={result}
+              summary={agent.summary}
+              icon={
+                <WorkflowAgentFace
+                  avatarIndex={undefined}
+                  name={agent.subagentType}
+                  color={configuredColor ? SUBAGENT_WORKFLOW_COLOR[configuredColor] : undefined}
+                  // 停止和失败不能回退 undefined，否则头像会显示等待三点。
+                  status={
+                    result === "completed" ? "done" : result === "failed" ? "failed" : undefined
+                  }
+                  idle={result === "stopped"}
+                  result={result}
+                  className="size-4 min-h-4! min-w-4!"
+                />
+              }
+              startedAt={agent.startedAt}
+              endedAt={agent.endedAt}
+              onOpen={
+                parentSessionId && onOpenSubagentSession
+                  ? () =>
+                      onOpenSubagentSession({
+                        parentSessionId,
+                        rootSessionId: rootSessionId ?? parentSessionId,
+                        childSessionId: agent.childSessionId,
+                        subagentType: agent.subagentType,
+                        title: agent.title,
+                      })
+                  : undefined
+              }
+            />
+          );
+        }
+      }
+    },
+    [
+      backgroundWorksById,
+      intl,
+      now,
+      onCancelBackgroundWork,
+      onOpenBackgroundBash,
+      onOpenSubagentSession,
+      onOpenWorkflowRun,
+      onStopSubagent,
+      parentSessionId,
+      pendingSubagentStops,
+      presentation,
+      rootSessionId,
+      timersPaused,
+      workflowRunsById,
+    ],
+  );
+
+  return (
+    <div ref={setScrollElement} className="max-h-72 overflow-y-auto">
+      {entries.length > ACTIVITY_LIST_VIRTUALIZE_THRESHOLD && scrollElement !== null ? (
+        <VirtualizedActivityList
+          entries={entries}
+          renderEntry={renderEntry}
+          scrollElement={scrollElement}
+        />
+      ) : (
+        entries.map((entry) => (
+          <ul key={entry.id} data-activity-id={entry.id}>
+            {renderEntry(entry)}
+          </ul>
+        ))
+      )}
+    </div>
+  );
+});
+
 function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
   const { intl } = useWCodeIntl();
   const presentation = useToolPresentationCapabilities();
   const capsuleContext = useContext(StatusCapsuleContext);
+  const setCapsuleOpen = capsuleContext?.setOpen;
   const isOfficeMode = useIsOfficeMode();
   const repository = useContext(GitStatusRepositoryContext);
   const {
@@ -1029,63 +1458,193 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
     gitCwd,
     workspaceIdentity,
     gitSummary,
+    gitDirtyFileCount,
+    gitWorktreeChangeSummary,
+    goal: propGoal,
+    plan: propPlan,
+    backgroundWorks,
+    runningSubagents,
+    endedSubagents,
+    activitySummaryDismissed,
     onRefreshGit,
     parentSessionId,
     rootSessionId,
     onCancelBackgroundWork,
     onStopSubagent,
     pendingSubagentStops,
+    onOpenGitReview: propOnOpenGitReview,
+    onOpenBackgroundBash: propOnOpenBackgroundBash,
+    onOpenWorkflowRun: propOnOpenWorkflowRun,
+    onOpenSubagentSession: propOnOpenSubagentSession,
+    onOpenSubagentDirectory: propOnOpenSubagentDirectory,
+    onOpenWorkflowRunDirectory: propOnOpenWorkflowRunDirectory,
   } = props;
   // 子会话标签切换只隐藏 forceMount 内容，不会卸载；导航前关闭 Portal，避免失去锚点。
-  const closeOnNavigate = <Args extends unknown[]>(action: ((...args: Args) => void) | undefined) =>
-    action
-      ? (...args: Args) => {
-          capsuleContext?.setOpen(null);
-          action(...args);
-        }
-      : undefined;
-  const onOpenGitReview = closeOnNavigate(props.onOpenGitReview);
-  const onOpenBackgroundBash = closeOnNavigate(props.onOpenBackgroundBash);
-  const onOpenWorkflowRun = closeOnNavigate(props.onOpenWorkflowRun);
-  const onOpenSubagentSession = closeOnNavigate(props.onOpenSubagentSession);
-  const onOpenSubagentDirectory = closeOnNavigate(props.onOpenSubagentDirectory);
-  const onOpenWorkflowRunDirectory = closeOnNavigate(props.onOpenWorkflowRunDirectory);
+  const onOpenGitReview = useMemo(
+    () =>
+      propOnOpenGitReview
+        ? (sourceId?: GitChangeSourceId) => {
+            setCapsuleOpen?.(null);
+            propOnOpenGitReview(sourceId);
+          }
+        : undefined,
+    [propOnOpenGitReview, setCapsuleOpen],
+  );
+  const onOpenBackgroundBash = useMemo(
+    () =>
+      propOnOpenBackgroundBash
+        ? (work: BackgroundWorkSummary) => {
+            setCapsuleOpen?.(null);
+            propOnOpenBackgroundBash(work);
+          }
+        : undefined,
+    [propOnOpenBackgroundBash, setCapsuleOpen],
+  );
+  const onOpenWorkflowRun = useMemo(
+    () =>
+      propOnOpenWorkflowRun
+        ? (target: ConversationStatusPanelWorkflowRunTarget) => {
+            setCapsuleOpen?.(null);
+            propOnOpenWorkflowRun(target);
+          }
+        : undefined,
+    [propOnOpenWorkflowRun, setCapsuleOpen],
+  );
+  const onOpenSubagentSession = useMemo(
+    () =>
+      propOnOpenSubagentSession
+        ? (request: OpenSubagentSideTabRequest) => {
+            setCapsuleOpen?.(null);
+            propOnOpenSubagentSession(request);
+          }
+        : undefined,
+    [propOnOpenSubagentSession, setCapsuleOpen],
+  );
+  const onOpenSubagentDirectory = useMemo(
+    () =>
+      propOnOpenSubagentDirectory
+        ? (request: OpenSubagentDirectorySideTabRequest) => {
+            setCapsuleOpen?.(null);
+            propOnOpenSubagentDirectory(request);
+          }
+        : undefined,
+    [propOnOpenSubagentDirectory, setCapsuleOpen],
+  );
+  const onOpenWorkflowRunDirectory = useMemo(
+    () =>
+      propOnOpenWorkflowRunDirectory
+        ? (request: OpenWorkflowRunDirectorySideTabRequest) => {
+            setCapsuleOpen?.(null);
+            propOnOpenWorkflowRunDirectory(request);
+          }
+        : undefined,
+    [propOnOpenWorkflowRunDirectory, setCapsuleOpen],
+  );
+
   const workflowRuns = props.workflowRuns ?? EMPTY_WORKFLOW_RUNS;
+  const workflowRunsById = useMemo(
+    () => getWorkflowRunsIndex(workflowRuns).byRunId,
+    [workflowRuns],
+  );
+  const backgroundWorksById = useMemo(() => {
+    const map = new Map<string, BackgroundWorkSummary>();
+    for (const work of backgroundWorks ?? []) {
+      map.set(work.workId, work);
+    }
+    return map;
+  }, [backgroundWorks]);
+
   // actor.sessionId 是协议中的归属事实；没有关联的旧数据不猜测、不隐藏。
-  const workflowChildren = new Set(
-    workflowRuns.flatMap((run) =>
-      run.actors.flatMap((actor) => (actor.sessionId ? [actor.sessionId] : [])),
-    ),
+  const workflowChildren = useMemo(() => {
+    const ids = new Set<string>();
+    for (const run of workflowRuns) {
+      for (const actor of run.actors) {
+        if (actor.sessionId) ids.add(actor.sessionId);
+      }
+    }
+    return ids;
+  }, [workflowRuns]);
+
+  const dismissedSets = useMemo(
+    () => ({
+      at: activitySummaryDismissed?.at ?? 0,
+      subagentIds: new Set(activitySummaryDismissed?.subagentIds ?? []),
+      workflowRunIds: new Set(activitySummaryDismissed?.workflowRunIds ?? []),
+      workIds: new Set(activitySummaryDismissed?.workIds ?? []),
+    }),
+    [activitySummaryDismissed],
   );
-  const model = buildConversationStatusPanelModel({
-    ...props,
-    isOfficeMode,
-    runningSubagents: (props.runningSubagents ?? EMPTY_RUNNING_SUBAGENTS).filter(
-      (agent) => !workflowChildren.has(agent.childSessionId),
-    ),
-  });
-  const endedAgents = (props.endedSubagents ?? []).filter(
-    (agent) =>
-      !workflowChildren.has(agent.childSessionId) &&
-      (!props.activitySummaryDismissed?.subagentIds.includes(agent.childSessionId) ||
-        (agent.endedAt ?? 0) > props.activitySummaryDismissed.at),
+
+  const model = useMemo(
+    () =>
+      buildConversationStatusPanelModel({
+        isOfficeMode,
+        gitSummary,
+        gitDirtyFileCount,
+        gitWorktreeChangeSummary,
+        goal: propGoal,
+        plan: propPlan,
+        backgroundWorks,
+        workflowRuns,
+        runningSubagents: (runningSubagents ?? EMPTY_RUNNING_SUBAGENTS).filter(
+          (agent) => !workflowChildren.has(agent.childSessionId),
+        ),
+      }),
+    [
+      backgroundWorks,
+      gitDirtyFileCount,
+      gitSummary,
+      gitWorktreeChangeSummary,
+      isOfficeMode,
+      propGoal,
+      propPlan,
+      runningSubagents,
+      workflowChildren,
+      workflowRuns,
+    ],
   );
-  const endedRuns = workflowRuns.filter(
-    (run) =>
-      run.status !== "pending" &&
-      run.status !== "running" &&
-      !props.activitySummaryDismissed?.workflowRunIds.includes(run.runId),
+
+  const endedAgents = useMemo(
+    () =>
+      (endedSubagents ?? []).filter(
+        (agent) =>
+          !workflowChildren.has(agent.childSessionId) &&
+          (!dismissedSets.subagentIds.has(agent.childSessionId) ||
+            (agent.endedAt ?? 0) > dismissedSets.at),
+      ),
+    [dismissedSets, endedSubagents, workflowChildren],
   );
-  const endedWorks = (props.backgroundWorks ?? []).filter(
-    (work) =>
-      work.kind === "bash" &&
-      work.status !== "running" &&
-      !props.activitySummaryDismissed?.workIds.includes(work.workId),
+  const { endedRuns, endedRunIds } = useMemo(() => {
+    const list: WorkflowRunState[] = [];
+    const ids = new Set<string>();
+    for (const run of workflowRuns) {
+      if (
+        run.status !== "pending" &&
+        run.status !== "running" &&
+        !dismissedSets.workflowRunIds.has(run.runId)
+      ) {
+        list.push(run);
+        ids.add(run.runId);
+      }
+    }
+    return { endedRuns: list, endedRunIds: ids };
+  }, [dismissedSets, workflowRuns]);
+  const endedWorks = useMemo(
+    () =>
+      (backgroundWorks ?? []).filter(
+        (work) =>
+          work.kind === "bash" &&
+          work.status !== "running" &&
+          !dismissedSets.workIds.has(work.workId),
+      ),
+    [backgroundWorks, dismissedSets],
   );
-  const now = useNowTicker(
+
+  // 折叠态仅在存在活跃 Goal 时按秒刷新；活动列表的 1Hz 计时下沉到展开后的 ActivityPopoverList。
+  const goalNow = useNowTicker(
     !props.timersPaused &&
-      (model.runningBashWorks.length + model.runningWorkflowRuns.length > 0 ||
-        (model.goal?.status === "active" && model.goal.activeRunStartedAtMs != null)),
+      model.goal?.status === "active" &&
+      model.goal.activeRunStartedAtMs != null,
   );
   const gitData = repository?.workspacePath === (gitCwd ?? workspacePath) ? repository : null;
   const changes = gitData
@@ -1105,192 +1664,44 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
       })
     : "";
   const canGit = Boolean(
-    !isOfficeMode &&
-    gitSummary?.isRepository &&
-    (files.length || (props.gitDirtyFileCount ?? 0) > 0),
+    !isOfficeMode && gitSummary?.isRepository && (files.length || (gitDirtyFileCount ?? 0) > 0),
   );
-  // 运行与已结束项来自权威投影；已结束摘要保留到下次成功发送边界。
-  const activities = [
-    ...model.runningBashWorks.map((work) => ({
-      id: "bash:" + work.workId,
-      startedAt: work.startedAt,
-      node: (
-        <RunningStatusItem
-          work={work}
-          now={now}
-          onOpenBackgroundBash={onOpenBackgroundBash}
-          onCancelBackgroundWork={onCancelBackgroundWork}
-        />
-      ),
-    })),
-    ...model.runningWorkflowRuns.map((run) => ({
-      id: "workflow:" + run.runId,
-      startedAt: run.startedAt,
-      node: (
-        <WorkflowRunRow
-          run={run}
-          actors={workflowRuns.find((item) => item.runId === run.runId)?.actors}
-          now={now}
-          onOpenWorkflowRun={onOpenWorkflowRun}
-          onCancelBackgroundWork={onCancelBackgroundWork}
-        />
-      ),
-    })),
-    ...model.runningSubagentWorks.map((agent) => ({
-      id: "agent:" + agent.childSessionId,
-      startedAt: agent.startedAt,
-      node: (
-        <SubagentStatusSection
-          timersPaused={props.timersPaused}
-          subagents={[agent]}
-          parentSessionId={parentSessionId}
-          rootSessionId={rootSessionId}
-          onStopSubagent={onStopSubagent}
-          pendingSubagentStops={pendingSubagentStops}
-          onOpenSubagentSession={onOpenSubagentSession}
-        />
-      ),
-    })),
-  ].sort(
-    (a, b) =>
-      (a.startedAt ?? Number.MAX_SAFE_INTEGER) - (b.startedAt ?? Number.MAX_SAFE_INTEGER) ||
-      a.id.localeCompare(b.id),
-  );
-  const endedActivities: { id: string; result: ActivityResult; node: ReactNode }[] = [
-    ...endedWorks.map((work) => {
-      const result: ActivityResult =
-        work.status === "failed" ? "failed" : work.status === "cancelled" ? "stopped" : "completed";
-      return {
-        id: `bash:${work.workId}`,
-        result,
-        node: (
-          <EndedActivityItem
-            title={work.title}
-            summary={work.resultSummary}
-            result={result}
-            icon={<SquareTerminalIcon className="size-4" />}
-            startedAt={work.startedAt}
-            endedAt={work.endedAt}
-            onOpen={onOpenBackgroundBash ? () => onOpenBackgroundBash(work) : undefined}
-          />
-        ),
-      };
-    }),
-    ...endedRuns.map((run) => {
-      const work = props.backgroundWorks?.find((item) => item.workId === run.runId);
-      const result: ActivityResult =
-        run.status === "errored" ? "failed" : run.status === "stopped" ? "stopped" : "completed";
-      const title =
-        work?.title && work.title !== run.runId
-          ? work.title
-          : intl.formatMessage({ id: "chat.toolCall.workflow.fallbackName" });
-      return {
-        id: `workflow:${run.runId}`,
-        result,
-        node: (
-          <EndedActivityItem
-            title={title}
-            result={result}
-            summary={run.error || run.resultPreview}
-            icon={
-              <span
-                className={cn(
-                  "mt-1 block size-1.5 rounded-full",
-                  result === "completed"
-                    ? "bg-success"
-                    : result === "failed"
-                      ? "bg-destructive"
-                      : "bg-foreground-subtle",
-                )}
-              />
-            }
-            actors={run.actors}
-            startedAt={work?.startedAt}
-            endedAt={work?.endedAt}
-            onOpen={
-              run.toolCallId && onOpenWorkflowRun
-                ? () =>
-                    onOpenWorkflowRun({
-                      runId: run.runId,
-                      toolCallId: run.toolCallId!,
-                      workflowName: title,
-                    })
-                : undefined
-            }
-          />
-        ),
-      };
-    }),
-    ...endedAgents.map((agent) => {
-      const configuredColor = presentation.agentColor?.(agent.subagentType);
-      const result: ActivityResult =
-        agent.status === "failed"
-          ? "failed"
-          : agent.status === "cancelled"
-            ? "stopped"
-            : "completed";
-      return {
-        id: `agent:${agent.childSessionId}`,
-        result,
-        node: (
-          <EndedActivityItem
-            title={agent.title}
-            result={result}
-            summary={agent.summary}
-            icon={
-              <WorkflowAgentFace
-                avatarIndex={undefined}
-                name={agent.subagentType}
-                color={configuredColor ? SUBAGENT_WORKFLOW_COLOR[configuredColor] : undefined}
-                // 停止和失败不能回退 undefined，否则头像会显示等待三点。
-                status={
-                  result === "completed" ? "done" : result === "failed" ? "failed" : undefined
-                }
-                idle={result === "stopped"}
-                result={result}
-                className="size-4 min-h-4! min-w-4!"
-              />
-            }
-            startedAt={agent.startedAt}
-            endedAt={agent.endedAt}
-            onOpen={
-              parentSessionId && onOpenSubagentSession
-                ? () =>
-                    onOpenSubagentSession({
-                      parentSessionId,
-                      rootSessionId: rootSessionId ?? parentSessionId,
-                      childSessionId: agent.childSessionId,
-                      subagentType: agent.subagentType,
-                      title: agent.title,
-                    })
-                : undefined
-            }
-          />
-        ),
-      };
-    }),
-  ];
+
+  const runningActivityCount =
+    model.runningBashWorks.length +
+    model.runningWorkflowRuns.length +
+    model.runningSubagentWorks.length;
+  const endedActivityCount = endedWorks.length + endedRuns.length + endedAgents.length;
+
   // 旧实现用本轮结束明细统一挡住目录，导致新终端完成时上一轮历史入口消失。
   // 两类目录按各自已收起身份独立展示，与本轮结果共存；首次完成不提前显示目录。
   const hasSubagentDirectory = Boolean(
-    props.activitySummaryDismissed?.subagentIds.length &&
+    activitySummaryDismissed?.subagentIds.length &&
     parentSessionId &&
     onOpenSubagentDirectory &&
     (props.endedSubagentCount ?? 0) > 0,
   );
   const hasWorkflowDirectory = Boolean(
-    props.activitySummaryDismissed?.workflowRunIds.length &&
+    activitySummaryDismissed?.workflowRunIds.length &&
     parentSessionId &&
     onOpenWorkflowRunDirectory &&
     (props.endedWorkflowRunCount ?? 0) > 0,
   );
   const hasHistoryEntry = hasSubagentDirectory || hasWorkflowDirectory;
+
   // 收起明细只清除旧失败；Bash 只保留本轮成功，独立 child/Workflow 跨轮保留。
-  const failedCount = endedActivities.filter((item) => item.result === "failed").length;
+  const failedCount =
+    endedWorks.filter((work) => work.status === "failed").length +
+    endedRuns.filter((run) => run.status === "errored").length +
+    endedAgents.filter((agent) => agent.status === "failed").length;
+  const hasStoppedEnded =
+    endedWorks.some((work) => work.status === "cancelled") ||
+    endedRuns.some((run) => run.status === "stopped") ||
+    endedAgents.some((agent) => agent.status === "cancelled");
   const completedBashCount = endedWorks.filter((work) => work.status === "resultPending").length;
   const previewCompletedCount =
     workflowRuns.filter((run) => run.status === "completed").length +
-    (props.endedSubagents ?? []).filter(
+    (endedSubagents ?? []).filter(
       (agent) => agent.status === "success" && !workflowChildren.has(agent.childSessionId),
     ).length;
   // null 只表示完整数量未知，不能抹掉已观察到的成功状态；undefined 兼容旧 CLI。
@@ -1302,71 +1713,68 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
     (completedCount ?? 0) > 0 || completedBashCount + previewCompletedCount > 0;
   const activityResult: ActivityResult = failedCount
     ? "failed"
-    : !hasCompletedResult && endedActivities.some((item) => item.result === "stopped")
+    : !hasCompletedResult && hasStoppedEnded
       ? "stopped"
       : "completed";
-  const activityLabel = activities.length
+  const activityLabel = runningActivityCount
     ? "chat.capsule.activity.running"
     : activityResult === "stopped"
       ? "chat.capsule.activityLabel"
       : `chat.capsule.activity.${activityResult}`;
-  const activityCount = activities.length || failedCount || completedCount;
-  const avatarResult: ActivityResult | undefined = activities.length ? undefined : activityResult;
-  // 头像组保留运行和成功项，不能复用摘要状态过滤；每个头像按自身事实显示徽标。
-  const avatarAgents = [
-    ...model.runningSubagentWorks,
-    ...(activities.length || avatarResult === "completed"
-      ? (props.endedSubagents ?? []).filter(
-          (agent) => agent.status === "success" && !workflowChildren.has(agent.childSessionId),
-        )
-      : endedAgents.filter((agent) =>
-          avatarResult === "failed" ? agent.status === "failed" : agent.status === "cancelled",
-        )),
-  ];
-  const activityAvatars = Array.from(
-    new Map<
-      string,
-      {
-        name: string;
-        status: "running" | "done" | "failed" | undefined;
-        result: ActivityResult | undefined;
-        color?: string;
-      }
-    >([
-      ...workflowRuns
+  const activityCount = runningActivityCount || failedCount || completedCount;
+  const avatarResult: ActivityResult | undefined = runningActivityCount
+    ? undefined
+    : activityResult;
+  const activeWaitingReason = useMemo(() => {
+    let foundSlot = false;
+    for (const run of workflowRuns) {
+      const reason = workflowRunWaitingReason(run);
+      if (reason === "backoff") return "backoff";
+      if (reason === "slot") foundSlot = true;
+    }
+    return foundSlot ? "slot" : undefined;
+  }, [workflowRuns]);
+
+  // 单遍生成器 + selectTopActivityAvatars（AC-010）：
+  // 集齐 3 个运行中头像立即早退，消除百并发下全量 Map 构建与两次 O(A log A) 排序。
+  const activityAvatars = useMemo(() => {
+    function* generateCandidates(): Generator<ActivityAvatarCandidate> {
+      for (const run of workflowRuns) {
         // 父 run 停止或失败不撤销 actor 已完成的事实；只补入本轮仍可见的结束 run。
-        .filter(
-          (run) =>
-            endedRuns.includes(run) ||
-            (activities.length
-              ? run.status === "running" || run.status === "pending" || run.status === "completed"
-              : avatarResult === "completed" && run.status === "completed"),
-        )
-        .flatMap((run) =>
-          run.actors
-            .filter(
-              (actor) =>
-                actor.status === "completed" ||
-                (activities.length && (run.status === "running" || run.status === "pending")),
+        const includeRun =
+          endedRunIds.has(run.runId) ||
+          (runningActivityCount > 0
+            ? run.status === "running" || run.status === "pending" || run.status === "completed"
+            : avatarResult === "completed" && run.status === "completed");
+        if (!includeRun) continue;
+        const runActive = run.status === "running" || run.status === "pending";
+        for (const actor of run.actors) {
+          if (actor.status !== "completed" && !(runningActivityCount > 0 && runActive)) continue;
+          yield {
+            id: actor.sessionId || `${run.runId}:${actor.siteId}:${actor.ordinal}`,
+            name: actor.name || actor.siteId,
+            status:
+              actor.status === "completed"
+                ? "done"
+                : actor.status === "running"
+                  ? "running"
+                  : undefined,
+            result: actor.status === "completed" ? "completed" : undefined,
+          };
+        }
+      }
+
+      const avatarAgents = [
+        ...model.runningSubagentWorks,
+        ...(runningActivityCount > 0 || avatarResult === "completed"
+          ? (endedSubagents ?? []).filter(
+              (agent) => agent.status === "success" && !workflowChildren.has(agent.childSessionId),
             )
-            .map(
-              (actor) =>
-                [
-                  actor.sessionId || `${run.runId}:${actor.siteId}:${actor.ordinal}`,
-                  {
-                    name: actor.name || actor.siteId,
-                    status:
-                      actor.status === "completed"
-                        ? "done"
-                        : actor.status === "running"
-                          ? "running"
-                          : undefined,
-                    result: actor.status === "completed" ? "completed" : undefined,
-                  },
-                ] as const,
-            ),
-        ),
-      ...avatarAgents.map((agent) => {
+          : endedAgents.filter((agent) =>
+              avatarResult === "failed" ? agent.status === "failed" : agent.status === "cancelled",
+            )),
+      ];
+      for (const agent of avatarAgents) {
         // 消息区与运行详情已经读取配置色，胶囊和结束详情必须使用同一身份来源。
         const configuredColor = presentation.agentColor?.(agent.subagentType);
         const result: ActivityResult | undefined =
@@ -1377,43 +1785,40 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
               : agent.status === "cancelled"
                 ? "stopped"
                 : undefined;
-        return [
-          agent.childSessionId,
-          {
-            name: agent.subagentType,
-            status:
-              result === undefined
-                ? agent.status === "running"
-                  ? "running"
-                  : undefined
-                : result === "completed"
-                  ? "done"
-                  : result === "failed"
-                    ? "failed"
-                    : undefined,
-            result,
-            color: configuredColor ? SUBAGENT_WORKFLOW_COLOR[configuredColor] : undefined,
-          },
-        ] as const;
-      }),
-    ]).entries(),
-  )
-    // 等待和运行都没有 result，旧排序会让三个等待 actor 挤掉真正运行的代理。
-    // 先按运行、等待、结束占名额，再单独排列展示位置。
-    .sort(
-      ([, left], [, right]) =>
-        Number(left.result !== undefined) - Number(right.result !== undefined) ||
-        Number(right.status === "running") - Number(left.status === "running"),
-    )
-    .slice(0, 3)
-    // 占位优先级不等于展示顺序：选定后完成在左、进行中在右，不能先换序再截取。
-    .sort(
-      ([, left], [, right]) =>
-        Number(right.result !== undefined) - Number(left.result !== undefined),
-    );
+        yield {
+          id: agent.childSessionId,
+          name: agent.subagentType,
+          status:
+            result === undefined
+              ? agent.status === "running"
+                ? "running"
+                : undefined
+              : result === "completed"
+                ? "done"
+                : result === "failed"
+                  ? "failed"
+                  : undefined,
+          result,
+          ...(configuredColor ? { color: SUBAGENT_WORKFLOW_COLOR[configuredColor] } : {}),
+        };
+      }
+    }
+
+    return selectTopActivityAvatars(generateCandidates(), 3);
+  }, [
+    avatarResult,
+    endedAgents,
+    endedRunIds,
+    endedSubagents,
+    model.runningSubagentWorks,
+    presentation,
+    runningActivityCount,
+    workflowChildren,
+    workflowRuns,
+  ]);
 
   const goal = model.goal;
-  const goalSeconds = goal ? getConversationGoalElapsedSeconds(goal, now) : 0;
+  const goalSeconds = goal ? getConversationGoalElapsedSeconds(goal, goalNow) : 0;
   const goalDuration = formatDurationUnits(goalSeconds, intl.formatMessage);
   const goalStatus =
     goal && goal.status !== "active"
@@ -1474,14 +1879,12 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
           icon={<FileDiffIcon className="size-4" />}
           label={intl.formatMessage(
             { id: "chat.capsule.files" },
-            { count: files.length || props.gitDirtyFileCount || 0 },
+            { count: files.length || gitDirtyFileCount || 0 },
           )}
           secondary={
             <>
-              <span className="text-diff-added">+{props.gitWorktreeChangeSummary?.added ?? 0}</span>
-              <span className="text-diff-removed">
-                −{props.gitWorktreeChangeSummary?.removed ?? 0}
-              </span>
+              <span className="text-diff-added">+{gitWorktreeChangeSummary?.added ?? 0}</span>
+              <span className="text-diff-removed">−{gitWorktreeChangeSummary?.removed ?? 0}</span>
             </>
           }
         >
@@ -1497,7 +1900,10 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
                 title={`${change.workspaceRelativePath || change.path} · ${intl.formatMessage({ id: "chat.capsule." + source })}`}
                 aria-label={`${change.workspaceRelativePath || change.path} ${intl.formatMessage({ id: "chat.capsule." + source })} ${change.added + change.removed > 0 ? `+${change.added} -${change.removed}` : intl.formatMessage({ id: "chat.capsule.fileChanged" })}`}
                 className="flex w-full items-center gap-2 rounded-lg p-2 text-left text-ui-base hover:bg-hover"
-                onClick={closeOnNavigate(() => gitData?.openChange(change.path, source))}
+                onClick={() => {
+                  setCapsuleOpen?.(null);
+                  gitData?.openChange(change.path, source);
+                }}
               >
                 <FileDisplayIcon
                   src={resolveFileDisplayDescriptor(change.path).fileIconSrc}
@@ -1534,7 +1940,7 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
                   {intl.formatMessage({ id: "chat.statusPanel.viewAllChanges" })}
                 </span>
                 <span className="shrink-0 text-ui-sm text-foreground-subtle">
-                  {files.length || props.gitDirtyFileCount || 0}
+                  {files.length || gitDirtyFileCount || 0}
                 </span>
               </Button>
               {onRefreshGit ? (
@@ -1543,9 +1949,9 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
                     restoreFocusToTrigger
                     workspacePath={gitCwd ?? workspacePath}
                     gitSummary={gitSummary}
-                    dirtyFileCount={files.length || props.gitDirtyFileCount || 0}
+                    dirtyFileCount={files.length || gitDirtyFileCount || 0}
                     onRefreshGit={onRefreshGit}
-                    onModalOpen={() => capsuleContext?.setOpen(null)}
+                    onModalOpen={() => setCapsuleOpen?.(null)}
                     className="min-w-0 w-full p-0"
                     triggerClassName="h-8 w-full justify-start gap-2 rounded-lg border-0 px-2 text-left text-ui-base [&_svg]:shrink-0 [&_[data-branch-switcher-primary-icon]]:text-foreground"
                     renderTriggerLabel={(label) => (
@@ -1579,7 +1985,7 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
           ) : null}
         </StatusCapsule>
       ) : null}
-      {activities.length > 0 || endedActivities.length > 0 || hasHistoryEntry ? (
+      {runningActivityCount > 0 || endedActivityCount > 0 || hasHistoryEntry ? (
         <StatusCapsule
           id="activity"
           // 计数与实际渲染共用去重模型；已结束摘要不计入运行数。
@@ -1587,7 +1993,10 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
             "data-background-bash-count": model.runningBashWorks.length,
             "data-background-workflow-count": model.runningWorkflowRuns.length,
             "data-background-subagent-count": model.runningSubagentWorks.length,
-            "data-background-total-count": activities.length,
+            "data-background-total-count": runningActivityCount,
+            ...(activeWaitingReason === undefined
+              ? {}
+              : { "data-workflow-waiting-reason": activeWaitingReason }),
           }}
           icon={
             <span className="relative flex">
@@ -1617,7 +2026,7 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
               ) : (
                 <MonitorActivityIcon className="size-4" aria-hidden="true" />
               )}
-              {!activityAvatars.length && !activities.length && endedActivities.length > 0 ? (
+              {!activityAvatars.length && !runningActivityCount && endedActivityCount > 0 ? (
                 <svg
                   aria-hidden
                   className="pointer-events-none absolute bottom-0 left-0 size-4 overflow-visible"
@@ -1631,20 +2040,32 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
           label={intl.formatMessage({ id: activityLabel })}
           secondary={
             activityCount ||
-            (endedActivities.length > 0 && activityResult === "stopped"
+            (endedActivityCount > 0 && activityResult === "stopped"
               ? intl.formatMessage({ id: `chat.capsule.activity.${activityResult}` })
               : activityCount === null
                 ? undefined
                 : 0)
           }
         >
-          <div className="max-h-72 overflow-y-auto">
-            {[...activities, ...endedActivities].map((activity) => (
-              <ul key={activity.id} data-activity-id={activity.id}>
-                {activity.node}
-              </ul>
-            ))}
-          </div>
+          <ActivityPopoverList
+            backgroundWorksById={backgroundWorksById}
+            endedAgents={endedAgents}
+            endedRuns={endedRuns}
+            endedWorks={endedWorks}
+            onCancelBackgroundWork={onCancelBackgroundWork}
+            onOpenBackgroundBash={onOpenBackgroundBash}
+            onOpenSubagentSession={onOpenSubagentSession}
+            onOpenWorkflowRun={onOpenWorkflowRun}
+            onStopSubagent={onStopSubagent}
+            parentSessionId={parentSessionId}
+            pendingSubagentStops={pendingSubagentStops}
+            rootSessionId={rootSessionId}
+            runningBashWorks={model.runningBashWorks}
+            runningSubagentWorks={model.runningSubagentWorks}
+            runningWorkflowRuns={model.runningWorkflowRuns}
+            timersPaused={props.timersPaused}
+            workflowRunsById={workflowRunsById}
+          />
           {hasHistoryEntry ? (
             <>
               <EndedDirectoryRow
@@ -1652,7 +2073,7 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
                 icon={<SubagentCollectionIcon className="size-4 min-h-4! min-w-4!" />}
                 label={intl.formatMessage({ id: "sidePane.subagentDirectory" })}
                 testId="activity-subagent-directory"
-                separated={activities.length + endedActivities.length > 0}
+                separated={runningActivityCount + endedActivityCount > 0}
                 onOpen={
                   parentSessionId && onOpenSubagentDirectory
                     ? () =>
@@ -1668,7 +2089,7 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
                 icon={<WorkflowIcon className="size-4 shrink-0 text-foreground-subtle" />}
                 label={intl.formatMessage({ id: "sidePane.workflowDirectory" })}
                 testId="activity-workflow-directory"
-                separated={activities.length + endedActivities.length > 0 && !hasSubagentDirectory}
+                separated={runningActivityCount + endedActivityCount > 0 && !hasSubagentDirectory}
                 onOpen={
                   parentSessionId && onOpenWorkflowRunDirectory
                     ? () => onOpenWorkflowRunDirectory?.({ parentSessionId })

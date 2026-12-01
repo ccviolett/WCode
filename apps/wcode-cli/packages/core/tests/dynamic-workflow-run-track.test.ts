@@ -22,6 +22,7 @@ import { BackgroundTaskTracker } from "../src/tool/executor/background-tasks.js"
 import type { ToolExecutorDeps } from "../src/tool/executor/types.js";
 import type { ExecutableToolCall } from "../src/tool/types.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
+import { createTestAgentRuntime } from "./test-agent-runtime.js";
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -1355,5 +1356,193 @@ describe("用户取消的 run：终态通知说清是谁停的", () => {
     await runtime.trackResumedDynamicWorkflowRun({ runId: "dwfrun-1", toolCallId: "call-origin" });
     expect(registry.get("dwfrun-1")?.status).toBe("running");
     expect(registry.get("dwfrun-1")?.stopInitiator).toBeUndefined();
+  });
+});
+
+describe("AC-014: 事件驱动 BackgroundTaskTracker（0 个 1s 轮询定时器）与 core 层 workflow_child 上下文去重", () => {
+  it("20 个并发 DWF 任务在 port 提供 onTaskStateChanged 时不创建任何 setInterval 轮询定时器，靠推送结算并自动退订", async () => {
+    vi.useFakeTimers();
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    try {
+      const registry = new InMemoryRuntimeTaskRegistry();
+      const events: SessionEvent[] = [];
+      const notifications: Array<{ text: string; taskId?: string }> = [];
+      const listeners = new Map<
+        string,
+        Set<(snapshot: DynamicWorkflowRunSnapshot | undefined) => void>
+      >();
+      let unsubscribeCount = 0;
+      let getTaskCalls = 0;
+
+      const deps = {
+        emitEvent: async (event: SessionEvent) => {
+          events.push(event);
+        },
+        enqueueBackgroundTaskNotification: (notification: { text: string; taskId?: string }) => {
+          notifications.push(notification);
+        },
+        runtimeTaskRegistry: registry,
+        dynamicWorkflowRunPort: {
+          async getTask(taskId: string) {
+            getTaskCalls += 1;
+            return {
+              runId: taskId,
+              taskId,
+              startedAt: new Date(0),
+              status: "running" as const,
+            };
+          },
+          onTaskStateChanged(
+            taskId: string,
+            listener: (snapshot: DynamicWorkflowRunSnapshot | undefined) => void,
+          ) {
+            let set = listeners.get(taskId);
+            if (!set) {
+              set = new Set();
+              listeners.set(taskId, set);
+            }
+            set.add(listener);
+            return () => {
+              unsubscribeCount += 1;
+              set?.delete(listener);
+              if (set?.size === 0) listeners.delete(taskId);
+            };
+          },
+          async cancel() {
+            return true;
+          },
+        },
+        sessionId: createSessionId("dwf-event-driven-tracker"),
+      } as unknown as ToolExecutorDeps;
+
+      const tracker = new BackgroundTaskTracker(deps);
+      const trace = createRootTraceContext({
+        sessionId: createSessionId("dwf-event-driven-tracker"),
+      });
+
+      // 并发追踪 20 个 DWF run。
+      for (let index = 0; index < 20; index += 1) {
+        const runId = `dwfrun-push-${index}`;
+        await tracker.trackBackgroundTask(
+          { id: `call-push-${index}`, name: CREATE_WORKFLOW_TOOL_NAME, input: {} },
+          { status: "backgrounded", backgroundTaskId: runId },
+          trace,
+          undefined,
+        );
+      }
+
+      // 事件驱动模式下严禁启动任何 setInterval(1000) 定时器。
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+      expect(listeners.size).toBe(20);
+      const callsAfterInit = getTaskCalls;
+
+      // 推进 10 秒：无轮询，因此不会多出任何一次 getTask 查询。
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(getTaskCalls).toBe(callsAfterInit);
+
+      // 经推送回调逐个结算全部 20 个 run。
+      for (let index = 0; index < 20; index += 1) {
+        const runId = `dwfrun-push-${index}`;
+        const snapshot: DynamicWorkflowRunSnapshot = {
+          runId,
+          taskId: runId,
+          startedAt: new Date(0),
+          completedAt: new Date(10_000),
+          status: "completed",
+          output: `done-${index}`,
+        };
+        for (const listener of Array.from(listeners.get(runId) ?? [])) {
+          listener(snapshot);
+        }
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const completedEvents = events.filter(
+        (event) => event.type === SessionEventType.BackgroundTaskCompleted,
+      );
+      expect(completedEvents).toHaveLength(20);
+      expect(notifications).toHaveLength(20);
+      expect(unsubscribeCount).toBe(20);
+      expect(listeners.size).toBe(0);
+    } finally {
+      setIntervalSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("AC-005 core 兜底：直接传未包装 contextSourcePort/skillPort 的 10 个并发 workflow_child 仍按 parentSessionId+cwd 去重", async () => {
+    let contextProbes = 0;
+    let skillScans = 0;
+    const rawContextPort = {
+      async resolveContextSources(request: { workingDirectory: string }) {
+        contextProbes += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return {
+          workingDirectory: request.workingDirectory,
+          envInfo: {
+            workingDirectory: request.workingDirectory,
+            platform: "darwin",
+            osVersion: "test",
+            currentDate: "2026-12-01",
+            isGitRepository: true,
+            gitBranch: "main",
+          },
+          diagnostics: [],
+        };
+      },
+      async resolveEnvironment(request: { workingDirectory: string }) {
+        return {
+          workingDirectory: request.workingDirectory,
+          platform: "darwin",
+          osVersion: "test",
+          currentDate: "2026-12-01",
+        };
+      },
+      async resolveGitContext() {
+        return { isGitRepository: true, gitBranch: "main" };
+      },
+    };
+    const rawSkillPort = {
+      async discoverSkills() {
+        skillScans += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return { skills: [], diagnostics: [], totalDiscovered: 0 };
+      },
+      async loadSkill() {
+        return { content: "", skill: { name: "none" } };
+      },
+    };
+    const sharedParentId = createSessionId("dwf-core-fallback-parent");
+    const cwd = "/tmp/wcode-core-fallback-cwd";
+    const runtimes = Array.from({ length: 10 }, (_, index) =>
+      createTestAgentRuntime(
+        createSessionId(`dwf-core-child-${index}`),
+        {
+          agentName: "workflow-child-test",
+          workingDirectory: cwd,
+          parentSessionId: sharedParentId,
+          taskType: "workflow_child",
+        },
+        {
+          eventStore: createTestSessionEventStore(),
+          contextSourcePort: rawContextPort as never,
+          skillPort: rawSkillPort as never,
+          modelAdapter: {
+            async generateText() {
+              return {
+                finishReason: "stop",
+                text: "ok",
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              };
+            },
+          } as never,
+        },
+      ),
+    );
+
+    await Promise.all(runtimes.map((rt, index) => rt.executeTurn(`run-${index}`)));
+    expect(contextProbes).toBe(1);
+    expect(skillScans).toBe(1);
   });
 });

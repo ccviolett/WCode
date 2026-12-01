@@ -487,6 +487,14 @@ export interface V4GatewayHost {
     sessionId: string,
     persistedMessages?: MessageWithParts[],
   ): Promise<PersistedEventsLoadResult>;
+  /**
+   * detached child 终态宽限期满或随父会话释放时，清理其在共享内存 eventStore 中的事件表
+   * （如调用 `eventStore.deleteSession(childSessionId)`），避免百并发 × 多 actor 永久泄漏。
+   */
+  deleteDetachedChildEvents?(
+    childSessionId: string,
+    parentSessionId?: string,
+  ): Promise<void> | void;
   /** 仅用于低频生命周期和恢复裁决；高频 event/stream trace 禁止走生产日志。 */
   onDebug?(message: string): void;
   onError?(scope: string, error: unknown, context?: V4GatewayErrorContext): void;
@@ -540,6 +548,8 @@ const PROJECTION_EVENT_COMMIT_TIMEOUT_MS = 25_000;
 const MAX_TELEMETRY_EVENT_IDS = 2_000;
 /** detached subagent child 终态后无订阅者时，publisher 由低频 tick 释放前的保留时长。 */
 export const DETACHED_CHILD_PUBLISHER_GRACE_MS = 120_000;
+/** 无订阅者 detached child 未预建 publisher 时的有界延迟原始事件尾，供孤儿/无 eventStore 场景首订补齐。 */
+const DETACHED_DEFERRED_RAW_EVENTS_LIMIT = 512;
 
 class ProjectionEventCommitWaitError extends Error {
   constructor(
@@ -666,6 +676,11 @@ export class ConversationV4Gateway {
   private readonly detachedChildParent = new Map<string, string>();
   private readonly detachedChildrenByParent = new Map<string, Set<string>>();
   private readonly detachedTerminalAt = new Map<string, number>();
+  /** 无订阅者 detached child 的轻量有界延迟事件尾（不建 ConversationTopicPublisher / ProductProjection）。 */
+  private readonly detachedDeferredEvents = new Map<
+    string,
+    { events: SessionEvent[]; head: number }
+  >();
   /** 冷恢复协调器（既有 activation 单飞 + 错误分型）。 */
   private readonly coldResume: ColdSessionResumeCoordinator;
   /** 订阅 → flush 调度状态（publisher 内部不持有定时器，调度归网关）。 */
@@ -1229,14 +1244,20 @@ export class ConversationV4Gateway {
   /**
    * subagent child 使用父 record 的外部 sink，但保留独立 session topic。显式登记这类
    * detached live session，避免把任意偶然存在的 cold publisher 都误判为运行中 child。
+   *
+   * 懒建策略（AC-013）：无活跃订阅者时不构造或驱动 `ConversationTopicPublisher` + `ProductProjection`，
+   * 仅保留轻量归属/终态登记、live telemetry 观察与有界延迟尾，待首次订阅时按需懒建并从持久化/共享
+   * eventStore 水合。权限与提问交互镜像已在 core `notifyExternalChildSessionEvent` 先行发往父会话，
+   * 不依赖子会话 publisher。
    */
   ingestDetachedLiveSession(
     sessionId: string,
     event: SessionEvent,
     parentSessionId?: string,
   ): void {
+    if (this.disposed) return;
     if (!this.detachedLiveSessions.has(sessionId)) {
-      this.host.onDebug?.(`register detached live child publisher session=${sessionId}`);
+      this.host.onDebug?.(`register detached live child session=${sessionId}`);
     }
     this.detachedLiveSessions.add(sessionId);
     if (parentSessionId && parentSessionId !== sessionId) {
@@ -1255,11 +1276,61 @@ export class ConversationV4Gateway {
     } else if (event.type === SessionEventType.TurnStarted) {
       this.detachedTerminalAt.delete(sessionId);
     }
-    this.ingest(sessionId, event);
+
+    const publisher = this.publishers.get(sessionId);
+    if (publisher?.hasSubscribers() || (publisher && this.host.sessionExists(sessionId))) {
+      this.ingest(sessionId, event);
+      return;
+    }
+
+    const hydrationBuffer = this.hydrationBuffers.get(sessionId);
+    if (hydrationBuffer) {
+      // 首次订阅正在异步 loadPersistedEvents：记入 hydrationBuffer 等待合并，不提前构造临时 publisher。
+      const eventId = String(event.id);
+      if (!hydrationBuffer.eventIds.has(eventId)) {
+        hydrationBuffer.eventIds.add(eventId);
+        hydrationBuffer.rawEvents.push(event);
+      }
+      this.emitLiveTelemetryFact(sessionId, event);
+      return;
+    }
+
+    if (publisher) {
+      // 曾经被订阅、现已全部退订且持续产出新事件：释放闲置 publisher，恢复按需懒建。
+      this.publishers.delete(sessionId);
+      this.hydratedSessions.delete(sessionId);
+      this.rawSequenceStates.delete(sessionId);
+    }
+    this.emitLiveTelemetryFact(sessionId, event);
+    this.recordDetachedDeferredEvent(sessionId, event);
+  }
+
+  private recordDetachedDeferredEvent(sessionId: string, event: SessionEvent): void {
+    let queue = this.detachedDeferredEvents.get(sessionId);
+    if (!queue) {
+      queue = { events: [], head: 0 };
+      this.detachedDeferredEvents.set(sessionId, queue);
+    }
+    queue.events.push(slimRetainedModelRequest(event));
+    while (queue.events.length - queue.head > DETACHED_DEFERRED_RAW_EVENTS_LIMIT) {
+      queue.events[queue.head] = undefined as unknown as SessionEvent;
+      queue.head += 1;
+    }
+    if (queue.head >= 256 && queue.head * 2 >= queue.events.length) {
+      queue.events = queue.events.slice(queue.head);
+      queue.head = 0;
+    }
+  }
+
+  private takeDetachedDeferredEvents(sessionId: string): SessionEvent[] {
+    const queue = this.detachedDeferredEvents.get(sessionId);
+    if (!queue) return [];
+    this.detachedDeferredEvents.delete(sessionId);
+    return queue.head === 0 ? queue.events : queue.events.slice(queue.head);
   }
 
   /**
-   * 低频 tick 兜底：释放已终态、无订阅者、且没有自己 record 的 detached child publisher。
+   * 低频 tick 兜底：释放已终态、无订阅者、且没有自己 record 的 detached child publisher 与内存事件。
    * 释放后再被订阅走既有 cold resume（child 作为 subagent_child 持久化在 session store）。返回释放数。
    */
   pruneDetachedChildPublishers(
@@ -1277,9 +1348,27 @@ export class ConversationV4Gateway {
     return released;
   }
 
-  private releaseDetachedChild(childId: string): void {
+  private releaseDetachedChild(childId: string, explicitParentId?: string): void {
+    const parentId = explicitParentId ?? this.detachedChildParent.get(childId);
     this.host.onDebug?.(`release detached live child publisher session=${childId}`);
     this.cleanupSessionRuntime(childId, { clearCommandInbox: false, notifyIndexRemoved: false });
+    if (this.host.deleteDetachedChildEvents) {
+      try {
+        void Promise.resolve(this.host.deleteDetachedChildEvents(childId, parentId)).catch(
+          (error) => {
+            this.host.onError?.("v4.detachedChild.deleteEvents", error, {
+              sessionId: childId,
+              ...(parentId ? { parentSessionId: parentId } : {}),
+            });
+          },
+        );
+      } catch (error) {
+        this.host.onError?.("v4.detachedChild.deleteEvents", error, {
+          sessionId: childId,
+          ...(parentId ? { parentSessionId: parentId } : {}),
+        });
+      }
+    }
   }
 
   /**
@@ -3134,6 +3223,7 @@ export class ConversationV4Gateway {
     if (options.clearCommandInbox) this.inbox.clearSession(sessionId);
     this.telemetryNormalizer.clearSession(sessionId);
     this.detachedLiveSessions.delete(sessionId);
+    this.detachedDeferredEvents.delete(sessionId);
     this.projectionFaultedSessions.delete(sessionId);
     // detached child 归属清理：自己作为 child 从父表摘除；作为父则连带释放没有 record 的 child。
     this.detachedTerminalAt.delete(sessionId);
@@ -3150,7 +3240,7 @@ export class ConversationV4Gateway {
       for (const childId of children) {
         this.detachedChildParent.delete(childId);
         if (this.host.sessionExists(childId)) continue;
-        this.releaseDetachedChild(childId);
+        this.releaseDetachedChild(childId, sessionId);
       }
     }
   }
@@ -3190,6 +3280,7 @@ export class ConversationV4Gateway {
     this.detachedChildParent.clear();
     this.detachedChildrenByParent.clear();
     this.detachedTerminalAt.clear();
+    this.detachedDeferredEvents.clear();
     this.projectionFaultedSessions.clear();
     this.indexPublishers.dispose();
     this.configPublishers.clear();
@@ -3546,6 +3637,7 @@ export class ConversationV4Gateway {
     // 只记住 await 之前的 existing 引用是不够的：load 等待期间 raw event
     // 会继续推进这个 publisher，synthesized 返回后却把它整体删除，queue/stream 随之
     // 消失。重建以 sourceEventSeq 为 raw snapshot 边界，并把等待窗口内事件补回。
+    const deferredEvents = this.takeDetachedDeferredEvents(sessionId);
     const publisher = latestPublisher ?? existingAtStart ?? this.ensurePublisher(sessionId);
     this.rejectProjectionEventWaiters(
       sessionId,
@@ -3595,8 +3687,13 @@ export class ConversationV4Gateway {
     // 只能记录 load 开始后的事件。若 seq=N 已在 buffer 创建前进入 live publisher，而
     // load 只读到 N-1 时，rehydrate 后不能仅重放 N+1：raw reorder 会永久等待已经被
     // 丢掉的 N，连带让 running Agent 控制行消失。保留与 publisher 相同大小的 raw tail，
-    // 与 await 窗口 buffer 合并后从持久边界连续重放。
+    // 与 await 窗口 buffer（及懒建 detached child 的延迟尾）合并后从持久边界连续重放。
     const replayByEventId = new Map<string, SessionEvent>();
+    for (const rawEvent of deferredEvents) {
+      if (rawEvent.sequenceNumber <= 0 || rawEvent.sequenceNumber > sourceEventSeq) {
+        replayByEventId.set(String(rawEvent.id), rawEvent);
+      }
+    }
     for (const rawEvent of previousSequenceState?.recentRawEventsById.values() ?? []) {
       if (rawEvent.sequenceNumber <= 0 || rawEvent.sequenceNumber > sourceEventSeq) {
         replayByEventId.set(String(rawEvent.id), rawEvent);
@@ -3615,6 +3712,17 @@ export class ConversationV4Gateway {
       if (right.sequenceNumber > 0) return 1;
       return 0;
     });
+    if (loaded.events.length === 0 && sourceEventSeq === 0 && replayEvents.length > 0) {
+      // 无持久化/共享 eventStore 的孤儿 detached child 若在懒建前累计超过有界尾窗，
+      // 将起始游标对齐到首个保留事件的前一位，防止 reorder 永久等待已裁剪的前缀。
+      const firstPositiveSeq = replayEvents.find(
+        (event) => event.sequenceNumber > 0,
+      )?.sequenceNumber;
+      if (firstPositiveSeq !== undefined && firstPositiveSeq > 1) {
+        sequenceState.sourceEventSeq = firstPositiveSeq - 1;
+        sequenceState.offset = publisher.getSnapshot().seq - sequenceState.sourceEventSeq;
+      }
+    }
     for (const rawEvent of replayEvents) {
       for (const normalized of this.normalizeRuntimeEventSequence(sessionId, rawEvent)) {
         try {

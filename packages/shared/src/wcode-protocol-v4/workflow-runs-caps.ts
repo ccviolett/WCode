@@ -11,11 +11,17 @@
 //   - workflowRunStepCounts 是唯一允许的步数读法——表内 + 表外，读面三处（run 卡、时间线摘要、
 //     TUI 镜像）曾经各数各的，于是同一条 run 在三个地方显示三个步数。
 
+import { canonicalWorkflowRun } from "./workflow-runs-delta.js";
 import {
   WORKFLOW_RUNS_LIMITS,
   type WorkflowRunState,
   type WorkflowRunUsage,
 } from "./workflow-runs.js";
+
+/** 活跃 run 判定：`pending` 与 `running` 均为非终态，受状态感知淘汰保护。 */
+export function isWorkflowRunActive(run: Pick<WorkflowRunState, "status">): boolean {
+  return run.status === "pending" || run.status === "running";
+}
 
 /** 一条被拒实例的事件对两个计数器的影响。 */
 export interface UnlistedInstanceEvent {
@@ -79,27 +85,134 @@ export function discountUnlistedInstance(usage: WorkflowRunUsage): WorkflowRunUs
 }
 
 /**
- * 整键的条目预算（{@link WORKFLOW_RUNS_LIMITS.maxTotalEntries}）：超了就淘汰**最旧的终态 run**，
- * 直到回到预算内或者没有可淘汰的为止。
+ * 状态感知的 run 条数上限收口（Spec 001 / AC-001）：
  *
- * 三条不动的：在跑的 run（`pending` / `running`）——它正在产生事实，把它的表抽掉等于让面板当场
- * 失明；事件所属的那条 run——刚到的事实必须留得住；以及任何一条 run 的**部分**条目——这个协议
- * 没有条目删除语法，砍一半会让下游的增量对不上（diff 只能整键重发）。
+ * Bugfix 根因：旧实现直接 `runs.slice(runs.length - maxRuns)`，在「1 个长 run + 后续 >8 个短终态 run」
+ * 或单会话 >8 个并发 run 时会盲目驱逐仍在运行的 run，随后新到达的进度事件把被驱逐 run 重新复活成
+ * `status: "pending"` 空壳，导致详情页显示「待启动」且已完成的子代理状态被擦除。
  *
- * 纯且确定：只看 `runs` 的顺序（最旧在前）与各自的 status，所以冷回放逐条重放会淘汰出同一个集合。
+ * 修复依据：
+ *   1. 活跃 run（`pending` / `running`）与终态 run 分池计数，保持插入序 FIFO；
+ *   2. 终态数超出 `maxTerminalRuns` 时，仅淘汰最旧的终态 run（不淘汰 `eventRunId`），绝不动活跃 run；
+ *   3. 仅当活跃数本身超出 `maxActiveRuns`（128）时，才按 FIFO 淘汰最旧的活跃 run（不淘汰 `eventRunId`）。
+ */
+export function boundWorkflowRunsByStatus(
+  runs: WorkflowRunState[],
+  eventRunId: string,
+  limits: {
+    readonly maxActiveRuns: number;
+    readonly maxTerminalRuns: number;
+  } = WORKFLOW_RUNS_LIMITS,
+): WorkflowRunState[] {
+  let activeCount = 0;
+  let terminalCount = 0;
+  for (const run of runs) {
+    if (isWorkflowRunActive(run)) activeCount += 1;
+    else terminalCount += 1;
+  }
+  if (terminalCount <= limits.maxTerminalRuns && activeCount <= limits.maxActiveRuns) {
+    return runs;
+  }
+
+  let terminalOverflow = Math.max(0, terminalCount - limits.maxTerminalRuns);
+  let activeOverflow = Math.max(0, activeCount - limits.maxActiveRuns);
+  const kept: WorkflowRunState[] = [];
+  for (const run of runs) {
+    if (run.runId === eventRunId) {
+      kept.push(run);
+      continue;
+    }
+    if (isWorkflowRunActive(run)) {
+      if (activeOverflow > 0) {
+        activeOverflow -= 1;
+        continue;
+      }
+    } else if (terminalOverflow > 0) {
+      terminalOverflow -= 1;
+      continue;
+    }
+    kept.push(run);
+  }
+  return kept;
+}
+
+function canCompactTerminalRun(run: WorkflowRunState): boolean {
+  return run.actors.length > 0 || run.nodes.length > 0 || run.reports !== undefined;
+}
+
+/**
+ * 将终态 run 压成轻量化摘要（Spec 001 / AC-002）：
+ * 清空占体积的大表 `actors` / `nodes` / `reports` 并置 `truncated: true`，同时把被清掉的节点计数
+ * 折叠回 `usage.nodesUnlisted` / `usage.nodesUnlistedSettled`，保住 `workflowRunStepCounts` 与
+ * `status` / `usage` / `artifacts` / `phaseNames` / `lastEventSequence` 等摘要信息。
+ * 出口走 `canonicalWorkflowRun` 以保持键级增量 diff/apply 的逐字节规范键序不变量。
+ */
+function compactTerminalRun(run: WorkflowRunState): WorkflowRunState {
+  const droppedNodes = run.nodes.length;
+  let droppedSettled = 0;
+  for (const node of run.nodes) {
+    if (node.phase === "settled") droppedSettled += 1;
+  }
+  const nodesUnlisted = (run.usage.nodesUnlisted ?? 0) + droppedNodes;
+  const nodesUnlistedSettled = (run.usage.nodesUnlistedSettled ?? 0) + droppedSettled;
+  const usage: WorkflowRunUsage =
+    droppedNodes > 0
+      ? {
+          spentTokens: run.usage.spentTokens,
+          nodesUsed: run.usage.nodesUsed,
+          ...(nodesUnlisted > 0 ? { nodesUnlisted } : {}),
+          ...(nodesUnlistedSettled > 0 ? { nodesUnlistedSettled } : {}),
+        }
+      : run.usage;
+  const { reports: _droppedReports, ...rest } = run;
+  return canonicalWorkflowRun({
+    ...rest,
+    usage,
+    actors: [],
+    nodes: [],
+    truncated: true,
+  });
+}
+
+/**
+ * 整键的条目预算（{@link WORKFLOW_RUNS_LIMITS.maxTotalEntries}）：
+ * 超预算时按两阶段收口，且全程绝不动在跑的 run（`pending` / `running`）与事件所属的 `eventRunId`：
+ *   1. 先对最旧的终态 run 做摘要化裁剪（清空 `actors` / `nodes` / `reports` 并置 `truncated: true`，
+ *      保留 `status` / `usage` / `artifacts` / `phaseNames` / `lastEventSequence`），
+ *      其增量通过 `workflowRun.updated`（`removedActors` / `removedNodes` / `cleared`）与下游逐字节对齐；
+ *   2. 若全部可摘要终态 run 裁剪后仍超预算（高并发活跃 run 本身已超预算），再按 FIFO 淘汰最旧的
+ *      终态 run，进一步释放摘要字段字节以守住 16 MiB 快照红线。
+ *
+ * 纯且确定：只看 `runs` 的顺序（最旧在前）与各自的 status，所以冷回放逐条重放会得到同一个集合。
  * 预算之内时返回**同一个数组**，让未改动 run 的引用与增量的快路径都留着。
  */
 export function evictForEntryBudget(
   runs: WorkflowRunState[],
   eventRunId: string,
+  maxTotalEntries: number = WORKFLOW_RUNS_LIMITS.maxTotalEntries,
 ): WorkflowRunState[] {
   let total = 0;
   for (const run of runs) total += run.nodes.length + run.actors.length;
-  if (total <= WORKFLOW_RUNS_LIMITS.maxTotalEntries) return runs;
+  if (total <= maxTotalEntries) return runs;
+
   let remaining = runs;
-  while (total > WORKFLOW_RUNS_LIMITS.maxTotalEntries) {
+  let copied = false;
+  for (let index = 0; index < remaining.length && total > maxTotalEntries; index += 1) {
+    const run = remaining[index]!;
+    if (run.runId === eventRunId || isWorkflowRunActive(run) || !canCompactTerminalRun(run)) {
+      continue;
+    }
+    if (!copied) {
+      remaining = [...remaining];
+      copied = true;
+    }
+    total -= run.nodes.length + run.actors.length;
+    remaining[index] = compactTerminalRun(run);
+  }
+
+  while (total > maxTotalEntries) {
     const index = remaining.findIndex(
-      (run) => run.runId !== eventRunId && run.status !== "pending" && run.status !== "running",
+      (run) => run.runId !== eventRunId && !isWorkflowRunActive(run),
     );
     // 一条都淘汰不动（全在跑，或只剩事件自己那条）：超预算也照留。诚实地超一点，
     // 好过为了守住一个数字把一条活着的 run 从面板上抹掉。

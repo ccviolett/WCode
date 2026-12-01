@@ -446,9 +446,97 @@ export interface WorkflowActorSlotRef {
 }
 
 /** 门的裁决：处境 + 该订阅的会话 id（缺席 = 没有可订阅的东西，面板只能占位）。 */
-interface WorkflowActorGate {
+export interface WorkflowActorGate {
   state: WorkflowActorStartState;
   sessionId?: string;
+  /**
+   * 为 true 时表示该 actor 已入队（存在 `queued` 节点）但尚未派发：
+   * 占位视图据此区分「等待槽位」与从未被调度的「尚未启动」（Spec 001 UX-002）。
+   */
+  queued?: true;
+}
+
+/**
+ * 与 CLI `mintActorSessionId`（`apps/wcode-cli/packages/bootstrap/src/app/workflow-driver-helpers.ts`）
+ * 保持逐字符一致的段转义，供 journal 恢复已派发 actor 的会话 id。
+ */
+function sanitizeActorSessionSegment(value: string): string {
+  return value.replace(/_/g, "__").replace(/[^A-Za-z0-9.-]/g, "_");
+}
+
+function deriveWorkflowActorSessionId(runId: string, siteId: string, ordinal: number): string {
+  return `dwf-${sanitizeActorSessionSegment(runId)}-${sanitizeActorSessionSegment(`${siteId}@${ordinal}`)}`;
+}
+
+interface ActorRef {
+  siteId: string;
+  ordinal: number;
+}
+
+function readActorRef(value: unknown): ActorRef | undefined {
+  if (!isRecord(value)) return undefined;
+  const { siteId, ordinal } = value;
+  if (typeof siteId !== "string" || siteId.length === 0) return undefined;
+  if (typeof ordinal !== "number" || !Number.isInteger(ordinal) || ordinal < 0) return undefined;
+  return { siteId, ordinal };
+}
+
+/**
+ * 增量扫描 `workflowRunEvents` journal，恢复已启动 actor 持有转录的真实 sessionId（Spec 001 AC-003）。
+ *
+ * 根因：在 `queued` 期点开 actor tab 时 `tab.actorSessionId` 缺席；若该 run 随后完成被移出
+ * 实时投影，或节点数组因裁剪（`truncated`）淘汰了早期已结算节点，仅查内存投影会永久停留在
+ * 「尚未启动」。按与 `workflow-runs-actor-session.ts` 一致的规则回扫 journal：
+ * - `node-settled { cached: true }`：优先采用 `payload.sourceSessionId`，否则采用本 run 铸造会话；
+ * - `node-dispatched`：live 派发后本 run 铸造会话已落库并含导入前缀，覆盖先前导入会话且单调终止。
+ */
+export function createWorkflowActorSessionJournalScanner(slot: {
+  runId: string;
+  siteId: string;
+  ordinal: number;
+}): {
+  consume: (events: readonly WorkflowRunEventItem[]) => void;
+  sessionId: () => string | undefined;
+  /** 一旦观察到本 run 的 live `node-dispatched`，会话 id 已单调确定，可提前结束翻页。 */
+  settledOnMinted: () => boolean;
+} {
+  const instanceToActor = new Map<string, ActorRef>();
+  const mintedSessionId = deriveWorkflowActorSessionId(slot.runId, slot.siteId, slot.ordinal);
+  let resolvedSessionId: string | undefined;
+  let sawLiveDispatch = false;
+
+  const matchesSlot = (actor: ActorRef | undefined): boolean =>
+    actor !== undefined && actor.siteId === slot.siteId && actor.ordinal === slot.ordinal;
+
+  return {
+    consume(events) {
+      for (const event of events) {
+        const { payload } = event;
+        const instanceKey = refText(payload.instance);
+        const explicitActor = readActorRef(payload.actor);
+        if (instanceKey !== undefined && explicitActor !== undefined) {
+          instanceToActor.set(instanceKey, explicitActor);
+        }
+        const actor =
+          explicitActor ??
+          (instanceKey === undefined ? undefined : instanceToActor.get(instanceKey));
+        if (!matchesSlot(actor)) continue;
+
+        if (event.type === "node-dispatched") {
+          resolvedSessionId = mintedSessionId;
+          sawLiveDispatch = true;
+        } else if (event.type === "node-settled" && payload.cached === true) {
+          resolvedSessionId = nonEmptyText(payload.sourceSessionId) ?? mintedSessionId;
+        }
+      }
+    },
+    sessionId() {
+      return resolvedSessionId;
+    },
+    settledOnMinted() {
+      return sawLiveDispatch;
+    },
+  };
 }
 
 /**
@@ -466,13 +554,13 @@ interface WorkflowActorGate {
  * （未启动的药丸），那时没有会话 id 可反查。三值里 `unknown` 与 `notStarted` 的分界仍是要紧
  * 的那条：
  *
- * - actor 不在投影里、tab **有**会话 id → `unknown`，**绝不拦**。run 被 8-run 上限淘汰、
+ * - actor 不在投影里、tab **有**会话 id → `unknown`，**绝不拦**。run 被淘汰、
  *   冷恢复后投影为空时，直接订阅是 transcript 唯一的路；拦住它等于把已完结 run 的唯一持久
  *   视图关死。
- * - actor 不在投影里、tab **没有**会话 id → `notStarted`：没有可订阅的东西，占位是诚实的
- *   （脚本还没走到 `agent()`；run 若已被淘汰，这个槽位也确实从未启动过）。
- * - actor 在、一个非 `queued` 节点都没有 → `notStarted`；有 → `started`，订阅目标取投影里的
- *   会话 id，tab 打开时带的作兜底。门读的就是实时投影，首个节点派发即自愈。
+ * - actor 不在投影里、tab **没有**会话 id → `notStarted`（调用方在投影就绪后可再查 journal 恢复）。
+ * - actor 在、一个非 `queued` 节点都没有且 `actor.status !== "running"` → `notStarted`
+ *   （若有 `queued` 节点则标注 `queued: true` 供 UI 区分等待槽位）；否则 → `started`，
+ *   订阅目标取投影里的会话 id，tab 打开时带的作兜底。门读的就是实时投影，首个节点派发即自愈。
  *
  * 缓存命中是另一条开门的路：它直接发 `node-settled`，不经 `ensureSession`，这一世没建会话。
  * 门照样打开，因为投影里 actor 的 `sessionId` 就是**持有转录的那条**（shared 的
@@ -495,13 +583,25 @@ export function workflowActorStartState(
   }
   // 归属按 `siteId` + `ordinal`（journal 的键）比对：序号错了就是另一个实例，而
   // world-read 节点两个字段都缺席，于是从不给任何人开门。
-  const started = run.nodes.some(
-    (node) =>
-      node.actorSiteId === actor.siteId &&
-      node.actorOrdinal === actor.ordinal &&
+  let started = actor.status === "running";
+  let queued = false;
+  for (const node of run.nodes) {
+    if (node.actorSiteId !== actor.siteId || node.actorOrdinal !== actor.ordinal) continue;
+    if (node.phase === "queued") {
+      queued = true;
+    } else {
       // `queued` 是唯一**不**证明会话存在的相位。取补集而不是列举 dispatched/repairing/
       // nudged/settled，是为了让将来新增的相位默认开门——与 `unknown` 不拦同一个取向。
-      node.phase !== "queued",
-  );
-  return { state: started ? "started" : "notStarted", ...withSession };
+      started = true;
+      break;
+    }
+  }
+  if (started) {
+    return { state: "started", ...withSession };
+  }
+  return {
+    state: "notStarted",
+    ...withSession,
+    ...(queued ? { queued: true as const } : {}),
+  };
 }

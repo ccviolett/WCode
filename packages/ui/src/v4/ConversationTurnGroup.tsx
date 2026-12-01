@@ -91,6 +91,12 @@ import {
 } from "@/v4/WorkflowNotificationToolRow.js";
 import { ConversationWorkflowDigests } from "@/v4/ConversationWorkflowDigests.js";
 import { ConversationWorkflowCompletion } from "@/v4/ConversationWorkflowCompletion.js";
+import {
+  useWorkflowPendingQuestionsByRunId,
+  useWorkflowRunSummaryByRunId,
+  useWorkflowTurnRunBindings,
+} from "@/v4/useConversationProjection.js";
+import { isAmendWorkflowToolCall, isCreateWorkflowToolCall } from "@/lib/workflowToolNames.js";
 import { resolveWorkflowTurnDigests } from "@/v4/workflowTurnDigests.js";
 import { resolveWorkflowTurnCompletion } from "@/v4/workflowTurnCompletion.js";
 import {
@@ -1090,12 +1096,12 @@ function ConversationBackgroundResultWork({
   // 载荷缺席（批量轮、旧 transcript、bash/subagent）→ 原样退回标题行。
   const workflowNotification = resolveWorkflowNotification(unit);
   const workflowRunId = unit.header?.originMeta?.workId;
+  const workflowTargetRunId = workflowNotification ? workflowRunId : undefined;
   // 打开 run 详情：宿主注入 onOpenWorkflowRun + 联查到 toolCallId 才可点；冷恢复查不到时
-  // 展开体内不渲染链接。toolCallId 走投影/journal 联查表，与 CreateWorkflow 工具卡同一条打开路径。
+  // 展开体内不渲染链接。Spec 001 AC-006：按 runId 精确订阅，避免无关 run 进度触发通知行重绘。
   const workflowRunSummary =
-    workflowNotification && workflowRunId
-      ? context.workflowRunByRunId?.get(workflowRunId)
-      : undefined;
+    useWorkflowRunSummaryByRunId(context.projectionStore ?? null, workflowTargetRunId) ??
+    (workflowTargetRunId ? context.workflowRunByRunId?.get(workflowTargetRunId) : undefined);
   const openWorkflowRun =
     workflowNotification &&
     workflowRunId &&
@@ -1111,9 +1117,10 @@ function ConversationBackgroundResultWork({
           })
       : undefined;
   const workflowPendingQids =
-    workflowNotification && workflowRunId
-      ? context.workflowRunPendingQuestionsByRunId?.get(workflowRunId)
-      : undefined;
+    useWorkflowPendingQuestionsByRunId(context.projectionStore ?? null, workflowTargetRunId) ??
+    (workflowTargetRunId
+      ? context.workflowRunPendingQuestionsByRunId?.get(workflowTargetRunId)
+      : undefined);
   // 产物 chip → 全尺寸查看 tab。门比 `openWorkflowRun` 松一格：产物 tab 只需要
   // (parentSessionId, runId, artifactId)，**不需要** toolCallId——它不画因果图，也就不必
   // 回到那条 CreateWorkflow 工具行。冷恢复后联查不到 toolCallId 的通知行因此仍能开产物。
@@ -1369,8 +1376,31 @@ function ConversationTurnGroupImpl({
     [unit.assistantWorkRows, unit.isRunning],
   );
   // 上方已是工具摘要；下方运行卡在联接到 run 后立即显示，不能再等主代理回复结束。
-  // 依赖联接表保持实时更新，并由解析器按 runId 去重。直接启动轮
-  // 的 run 卡也从这里出：那一轮没有用户气泡、没有助手内容，run 卡就是它的全部呈现。
+  // Spec 001 AC-006：本轮只订阅「toolCallId → runId」稳定绑定，不订阅高频 run 进度对象；
+  // 每张卡片的实时进度由 `ConversationWorkflowDigests` 内的 per-runId selector 各自订阅，
+  // 避免单条 DWF 进度事件触发整轮与其余 99 张卡片重渲染。
+  const { workflowToolCallIds, resumeWorkflowRunIds } = useMemo(() => {
+    const toolCallIds: string[] = [];
+    const resumeIds: string[] = [];
+    for (const row of unit.assistantWorkRows) {
+      if (row.kind !== "toolCall") continue;
+      if (row.display?.kind === "resume_workflow_run") {
+        resumeIds.push(row.display.runId);
+      } else if (
+        row.display?.kind === "create_workflow" ||
+        isCreateWorkflowToolCall(row) ||
+        isAmendWorkflowToolCall(row)
+      ) {
+        toolCallIds.push(row.toolCallId);
+      }
+    }
+    return { workflowToolCallIds: toolCallIds, resumeWorkflowRunIds: resumeIds };
+  }, [unit.assistantWorkRows]);
+  const workflowTurnRunBindings = useWorkflowTurnRunBindings(
+    context.projectionStore ?? null,
+    workflowToolCallIds,
+    resumeWorkflowRunIds,
+  );
   const workflowRunByToolCallId = context.workflowRunByToolCallId;
   const workflowRunByRunId = context.workflowRunByRunId;
   const workflowGraphByToolCallId = context.workflowGraphByToolCallId;
@@ -1380,6 +1410,8 @@ function ConversationTurnGroupImpl({
       resolveWorkflowTurnDigests(unit, {
         byToolCallId: workflowRunByToolCallId,
         byRunId: workflowRunByRunId,
+        runIdByToolCallId: workflowTurnRunBindings.runIdByToolCallId,
+        originToolCallIdByRunId: workflowTurnRunBindings.originToolCallIdByRunId,
         graphByToolCallId: workflowGraphByToolCallId,
         fillGraphByRunId: workflowFillGraphByRunId,
       }),
@@ -1389,10 +1421,11 @@ function ConversationTurnGroupImpl({
       workflowGraphByToolCallId,
       workflowRunByRunId,
       workflowRunByToolCallId,
+      workflowTurnRunBindings,
     ],
   );
   // 完成卡：主代理消化 completed 通知的那一轮，轮尾落卡。
-  // 同一条门（轮结束）；联接只认 byRunId——通知轮里没有 CreateWorkflow 行可按 toolCallId 联。
+  // 实时 summary 在 `ConversationWorkflowCompletion` 内按 runId 精确订阅，本轮不因 workflowRuns 进度重绘。
   const workflowTurnCompletion = useMemo(
     () =>
       unit.isRunning

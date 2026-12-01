@@ -172,3 +172,54 @@ export function workflowRunActorsForLane(
     .filter((actor) => actor.siteId === laneId)
     .sort((left, right) => left.ordinal - right.ordinal);
 }
+
+/**
+ * 节点处于 `waiting` 相位时的细粒度等待原因（Spec 001 UX-002）：
+ * - `slot`：等待进程级并发闸门释放槽位；
+ * - `backoff`：上游限流/过载触发冷却退避。
+ *
+ * 保持 `statusOfRunNode` 的四值 `StepRunStatus` 与未开始节点的 `pending`（待开始）语义不变，
+ * 仅在存在真实 `waiting` 节点时提供可区分的等待原因标签与提示。
+ */
+export type WorkflowWaitingReason = "slot" | "backoff";
+
+function isActiveRunStatus(status: WorkflowRunState["status"]): boolean {
+  return status === "running" || status === "pending";
+}
+
+function classifyWaitingReason(
+  concurrency: WorkflowRunState["concurrency"] | undefined,
+): WorkflowWaitingReason {
+  return concurrency?.cooldownMs !== undefined && concurrency.cooldownMs > 0 ? "backoff" : "slot";
+}
+
+/** 运行中的 run 是否存在因并发槽位满或退避处于 `waiting` 的节点。 */
+export function workflowRunWaitingReason(
+  run: Pick<WorkflowRunState, "status" | "nodes" | "concurrency"> | undefined,
+): WorkflowWaitingReason | undefined {
+  if (!run || !isActiveRunStatus(run.status)) return undefined;
+  const hasWaitingNode = run.nodes.some((node) => node.phase === "waiting");
+  return hasWaitingNode ? classifyWaitingReason(run.concurrency) : undefined;
+}
+
+/** 指定 actor 实例当前是否因槽位满或退避处于 `waiting`（与尚未被调度的 `pending` 区分）。 */
+export function workflowActorWaitingReason(
+  run: Pick<WorkflowRunState, "status" | "nodes" | "concurrency"> | undefined,
+  actor: { siteId: string; ordinal: number } | undefined,
+): WorkflowWaitingReason | undefined {
+  if (!run || !actor || !isActiveRunStatus(run.status)) return undefined;
+  const hasWaitingNode = run.nodes.some(
+    (node) =>
+      node.actorSiteId === actor.siteId &&
+      node.actorOrdinal === actor.ordinal &&
+      node.phase === "waiting",
+  );
+  return hasWaitingNode ? classifyWaitingReason(run.concurrency) : undefined;
+}
+
+/** 等待原因对应的本地化文案键。 */
+export function workflowWaitingReasonMessageId(reason: WorkflowWaitingReason): string {
+  return reason === "backoff"
+    ? "chat.toolCall.workflow.run.waiting.backoff"
+    : "chat.toolCall.workflow.run.waiting.slot";
+}

@@ -24,6 +24,7 @@ import { BotGroupDeliveryProvider } from "@/v4/BotGroupDeliveryAction.js";
 import { useOptionalProjectDirectoryActions } from "@/project-sidebar/index.js";
 import { useIsOfficeMode } from "@/hooks/useInterfaceMode.js";
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -232,7 +233,11 @@ import { projectPendingGuideQueue } from "@/v4/pendingGuideProjection.js";
 import { ConversationQuotaBanner } from "@/v4/ConversationQuotaBanner.js";
 import { PendingCommandRecoveryBanner } from "@/v4/PendingCommandRecoveryBanner.js";
 import { AgentRuntimeExitBanner, useAgentRuntimeExitNotice } from "@/v4/AgentRuntimeExitBanner.js";
-import { ComposerStatusRow, ConversationStatusPanel } from "@/v4/ConversationStatusPanel.js";
+import {
+  ComposerStatusRow,
+  ConversationStatusPanel,
+  type ConversationStatusPanelProps,
+} from "@/v4/ConversationStatusPanel.js";
 import { SessionSubscriptionErrorPanel } from "@/v4/SessionSubscriptionErrorPanel.js";
 import { ConversationTimeline } from "@/v4/ConversationTimeline.js";
 import type { ConversationLatestTurnSummary } from "@/v4/conversationTimelineLiveTail.js";
@@ -264,10 +269,7 @@ import { buildConversationTurnRenderUnits } from "@/v4/conversationTurnRenderUni
 import { SessionPluginReferenceIconBoundary } from "@/v4/SessionPluginReferenceIconProvider.js";
 import type { ConversationStatusPanelWorkflowRunTarget } from "@/v4/conversationStatusPanelModel.js";
 import {
-  buildWorkflowRunByRunId,
   buildWorkflowSaveCandidatesByRunId,
-  buildWorkflowRunByToolCallId,
-  buildWorkflowRunPendingQuestionsByRunId,
   buildWorkflowFillGraphByRunId,
   buildWorkflowGraphByToolCallId,
   selectWorkflowJoinRowsInPartition,
@@ -276,13 +278,13 @@ import { buildWorkflowDraftByToolCallId } from "@/v4/workflowDraftJoin.js";
 import {
   WORKFLOW_RUN_DIRECTORY_LIMIT,
   countEndedWorkflowRuns,
-  workflowRunDirectoryRefreshKey,
 } from "@/v4/workflowRunDirectoryModel.js";
 import {
   getConversationRowsPartition,
   hasOlderRows,
   requiresAcceptedInputProjection,
   shouldAutoLoadIncompleteLeadingTurn,
+  type ConversationProjectionStore,
 } from "@/v4/conversationProjectionStore.js";
 import type {
   ConversationFileChangesRequestOptions,
@@ -335,7 +337,11 @@ import {
 } from "@/v4/slashCommands.js";
 import { useSlashCommands } from "@/hooks/useSlashCommands.js";
 import { useV4Conversation } from "@/v4/V4ConversationContext.js";
-import { useConversationProjection } from "@/v4/useConversationProjection.js";
+import {
+  useConversationProjectionWithoutWorkflowRuns,
+  useWorkflowRunDirectoryRefreshKey,
+  useWorkflowRuns,
+} from "@/v4/useConversationProjection.js";
 import { usePendingCommandRecovery } from "@/v4/usePendingCommandRecovery.js";
 import { useV4SessionQuotaBanner } from "@/v4/useV4SessionQuotaBanner.js";
 import { resolveMcpUnavailableNoticeInPartition } from "@/v4/mcpUnavailableBannerNotice.js";
@@ -684,6 +690,49 @@ function createAgentPresentationCapabilities(agents: ReturnType<typeof useSubage
   };
 }
 
+const EMPTY_STATUS_PANEL_WORKFLOW_RUNS: NonNullable<ConversationStatusPanelProps["workflowRuns"]> =
+  [];
+
+/**
+ * 隔离 `workflowRuns` 与 journal 目录摘要订阅的状态胶囊外壳（Spec 001 AC-006）：
+ * `SessionPane` 不再订阅高频 `workflowRuns` 进度更新；仅此胶囊自身消费活 run 列表与已结束工作流计数。
+ */
+const SessionStatusPanelWithWorkflowRuns = memo(function SessionStatusPanelWithWorkflowRuns({
+  projectionStore,
+  journalSessionId,
+  journalEnabled,
+  journalLive,
+  ...panelProps
+}: Omit<ConversationStatusPanelProps, "workflowRuns" | "endedWorkflowRunCount"> & {
+  projectionStore: ConversationProjectionStore | null;
+  journalSessionId: string | null;
+  journalEnabled: boolean;
+  journalLive: boolean;
+}) {
+  const workflowRuns = useWorkflowRuns(projectionStore) ?? EMPTY_STATUS_PANEL_WORKFLOW_RUNS;
+  const refreshKey = useWorkflowRunDirectoryRefreshKey(projectionStore);
+  // Bug 根因（2026-08-24 实测）：嵌套只读 transcript（dwf actor / subagent）也是 SessionPane，
+  // 必须由宿主传入 `journalEnabled = !readOnly && runtimeReady` 关闭无关查询，避免物化幽灵 runtime。
+  const workflowRunJournalSummaries = useWorkflowRunJournalSummaries({
+    sessionId: journalSessionId,
+    enabled: journalEnabled,
+    live: journalLive,
+    limit: WORKFLOW_RUN_DIRECTORY_LIMIT,
+    refreshKey,
+  });
+  const endedWorkflowRunCount = useMemo(
+    () => countEndedWorkflowRuns(workflowRunJournalSummaries ?? null),
+    [workflowRunJournalSummaries],
+  );
+  return (
+    <ConversationStatusPanel
+      {...panelProps}
+      workflowRuns={workflowRuns}
+      endedWorkflowRunCount={endedWorkflowRunCount}
+    />
+  );
+});
+
 /**
  * 单 pane 竖切：订阅 → 渲染 rows → composer 发送 / stop（06-ui §SessionPane）。
  *
@@ -842,7 +891,8 @@ export function SessionPane({
     );
   }, [conversationTelemetry, conversationTelemetryForegroundEnabled, sessionId, telemetryVisible]);
   const [lease, setLease] = useSessionPaneLease(sessionId, layer);
-  const state = useConversationProjection(lease);
+  // Spec 001 AC-006：忽略纯 workflowRuns 进度更新，防止单个 DWF 进度帧重绘整个 SessionPane 与 ConversationTimeline。
+  const state = useConversationProjectionWithoutWorkflowRuns(lease);
   const snapshot = state.snapshot;
   useEffect(() => {
     if (!lease || lease.sessionId !== sessionId || readOnly || selectionSideChat || !onRefreshGit)
@@ -2820,46 +2870,9 @@ export function SessionPane({
     },
     [onOpenWorkflowArtifact, remoteSessionId, workspaceIdentity, workspacePath],
   );
-  // 工具卡 → workflow run 的关联表。权威来源是 workflowRuns 投影里每条 run 的 toolCallId
-  // （schema 注释就写着它是「工具卡 → 详情页的关联键」）；工具行自己的 output 在 v4 下
-  // 只剩 formatCreateWorkflowModelContent 挑出的那句散文，结构化字段拿不到。
-  //
-  // 值不只是 runId：run 态的卡片本身要渲染状态词与步数，所以联接一次就把摘要算完
-  // （计数规则见 buildWorkflowRunByToolCallId，它的单测穷举 settled / observed 语义）。
-  // 重启后投影不再为空：CLI 冷物化把 journal 回放进同一个 reducer，
-  // 卡片 join 只读投影，不再合并发现查询。发现查询在这里只剩一个用途——
-  //
-  // `limit` 与 `refreshKey` 服务的是任务列表那条「已结束的工作流 · N」页脚行：
-  // - 深度取 run 目录页的同一个常量，否则页脚行的计数与页面上的行会是两套口径；
-  // - 触发器取**同一个派生函数**（run 数 + 已结算数），所以页脚行与它开出来的目录页新鲜度一致；
-  //   接投影的 `revision` 则会把一次分页读变成一条跟着节点事件走的流。
-  const workflowRunJournalSummaries = useWorkflowRunJournalSummaries({
-    sessionId,
-    // Bug 根因（2026-08-24 实测）：嵌套只读 transcript（dwf actor / subagent）也是 SessionPane，
-    // 无差别发这条查询等于拿子会话 id 去问一条按**父会话**建键的 journal；CLI 的冷会话前置
-    // 随即为正在运行的 detached actor 会话物化第二个 runtime（幽灵），双写事件日志，
-    // 直播冻结在「已工作 xx 秒」。只读 pane 也不消费 join 回退与任务列表页脚，直接关掉。
-    enabled: !readOnly && runtimeReady,
-    live: state.status === "live" && runtimeReady,
-    limit: WORKFLOW_RUN_DIRECTORY_LIMIT,
-    refreshKey: workflowRunDirectoryRefreshKey(snapshot?.workflowRuns?.runs),
-  });
-  const endedWorkflowRunCount = useMemo(
-    () => countEndedWorkflowRuns(workflowRunJournalSummaries ?? null),
-    [workflowRunJournalSummaries],
-  );
-  const workflowRunByToolCallId = useMemo(
-    () => buildWorkflowRunByToolCallId(snapshot?.workflowRuns?.runs),
-    [snapshot?.workflowRuns],
-  );
-  // runId 键的同源表：ResumeWorkflowRun 工具行的联接入口（display 带 runId，投影的
-  // toolCallId 跨 resume 沿用原始 CreateWorkflow 行，resume 行按 toolCallId 查不到）。
-  const workflowRunByRunId = useMemo(
-    () => buildWorkflowRunByRunId(snapshot?.workflowRuns?.runs),
-    [snapshot?.workflowRuns],
-  );
   // 发起 toolCallId → 静态图：图是 run 的属性，
   // 三种来源的轮尾 run 卡都到这一张表取图。行窗口一遍建成，随窗口重建。
+  // Spec 001 AC-006：workflowRuns 活投影联接已移出 rowContext，由消费组件按 runId/toolCallId 精确订阅。
   const selectWorkflowRows = useShallow(selectWorkflowJoinRowsInPartition);
   const workflowRows = selectWorkflowRows(rowsPartition);
   const workflowGraphByToolCallId = useMemo(
@@ -2883,11 +2896,6 @@ export function SessionPane({
   const workflowSaveCandidatesByRunId = useMemo(
     () => buildWorkflowSaveCandidatesByRunId(workflowRows),
     [workflowRows],
-  );
-  // Workflow 通知 manifest 的升级条目 Waiting→Answered 联查表（runId → 停驻 qid 集合）。
-  const workflowRunPendingQuestionsByRunId = useMemo(
-    () => buildWorkflowRunPendingQuestionsByRunId(snapshot?.workflowRuns?.runs),
-    [snapshot?.workflowRuns],
   );
   // 详情页入口（面板 Workflows 分区的行）。行只把「打开哪个 run」交出来（runId + toolCallId），
   // 会话与 workspace 身份照旧由这里补齐——与工具卡走的是同一个 handler，不存在第二条打开路径。
@@ -3379,9 +3387,7 @@ export function SessionPane({
           : undefined,
       workflowSaveCandidatesByRunId,
       ...(workflowSessionModel === undefined ? {} : { workflowSessionModel }),
-      workflowRunByToolCallId,
-      workflowRunByRunId,
-      workflowRunPendingQuestionsByRunId,
+      projectionStore: lease?.store ?? null,
       workflowGraphByToolCallId,
       workflowFillGraphByRunId,
       workflowDraftByToolCallId,
@@ -3438,9 +3444,7 @@ export function SessionPane({
       handleSendWorkflowSaveRequest,
       workflowSaveCandidatesByRunId,
       workflowSessionModel,
-      workflowRunByToolCallId,
-      workflowRunByRunId,
-      workflowRunPendingQuestionsByRunId,
+      lease?.store,
       workflowGraphByToolCallId,
       workflowFillGraphByRunId,
       workflowDraftByToolCallId,
@@ -6444,7 +6448,11 @@ export function SessionPane({
     !quotaBanner.dismissed &&
     (!projectedComposerError || quotaBanner.takesOverError || quotaBanner.state.blocksSubmit);
   const statusCapsules = !isDraft ? (
-    <ConversationStatusPanel
+    <SessionStatusPanelWithWorkflowRuns
+      projectionStore={lease?.store ?? null}
+      journalSessionId={sessionId}
+      journalEnabled={!readOnly && runtimeReady}
+      journalLive={state.status === "live" && runtimeReady}
       workspacePath={workspacePath}
       gitCwd={sessionCwd}
       workspaceIdentity={workspaceIdentity}
@@ -6460,7 +6468,6 @@ export function SessionPane({
       endedSubagents={subagents.ended}
       completedActivityCount={snapshot?.completedActivityCount}
       activitySummaryDismissed={snapshot?.activitySummaryDismissed}
-      workflowRuns={snapshot?.workflowRuns?.runs ?? []}
       endedSubagentCount={subagents.endedTotal}
       rootSessionId={rootSessionId ?? sessionId ?? undefined}
       parentSessionId={sessionId ?? undefined}
@@ -6503,7 +6510,6 @@ export function SessionPane({
       onOpenWorkflowRun={
         onOpenWorkflowRun && sessionId ? handleOpenWorkflowRunFromPanel : undefined
       }
-      endedWorkflowRunCount={endedWorkflowRunCount}
       onOpenWorkflowRunDirectory={
         onOpenWorkflowRunDirectory && !compactForRemoteControl
           ? handleOpenWorkflowRunDirectoryFromPanel

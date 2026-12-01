@@ -1780,3 +1780,181 @@ describe("会话计划目录（S13-S15）", () => {
     expect(publisher.getPlans().plans.map((row) => row.toolCallId)).toEqual(["early-plan"]);
   });
 });
+
+describe("ConversationTopicPublisher flush-time coalescing & O(1) retention log (AC-015)", () => {
+  it("2000 条高频流式 + 工作流事件在单窗口内按 O(K) 延迟合并，终态与全量重放逐字节一致", () => {
+    const log = new EventLog();
+    const publisher = new ConversationTopicPublisher("session-1", "epoch-1", { now: () => 0 });
+    const seed = [
+      log.push(SessionEventType.SessionCreated, { mode: "default", contextWindow: 200_000 }),
+      log.push(SessionEventType.TurnStarted, { turnNumber: 1, input: "burst" }, { turnId: "t1" }),
+      log.push(
+        SessionEventType.ModelStreaming,
+        { kind: "text_start", delta: "", done: false },
+        { turnId: "t1" },
+      ),
+    ];
+    for (const event of seed) publisher.ingest(event);
+    const { ack, frame: initial } = publisher.subscribe({
+      connectionId: "burst-conn",
+      deliveryProfile: "continuous",
+      workflowRunDeltas: true,
+    });
+    const store = { seq: 0, snapshot: null as ConversationSnapshot | null };
+    clientApply(store, initial!);
+
+    const runCount = 20;
+    const eventsPerRun = 40;
+    const startedAt = performance.now();
+    for (let r = 0; r < runCount; r += 1) {
+      const runId = `dwfrun-burst-${r}`;
+      publisher.ingest(
+        log.push(SessionEventType.DynamicWorkflowRunProgress, {
+          runId,
+          toolCallId: `tc-${r}`,
+          sequence: 0,
+          eventType: "run-started",
+          payload: { runId },
+        }),
+      );
+      for (let ordinal = 1; ordinal <= eventsPerRun; ordinal += 1) {
+        publisher.ingest(
+          log.push(SessionEventType.DynamicWorkflowRunProgress, {
+            runId,
+            toolCallId: `tc-${r}`,
+            sequence: ordinal,
+            eventType: "node-queued",
+            payload: { instance: { siteId: "ask#1", ordinal }, kind: "ask" },
+          }),
+        );
+      }
+    }
+    for (let i = 0; i < 1_200; i += 1) {
+      publisher.ingest(
+        log.push(
+          SessionEventType.ModelStreaming,
+          { kind: "text_delta", delta: `c${i % 10}`, done: false },
+          { turnId: "t1" },
+        ),
+      );
+    }
+    const flushed = publisher.flush(ack.subscriptionId)!;
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(flushed.payload.kind).toBe("deltas");
+    if (flushed.payload.kind === "deltas") {
+      // 2000+ 条事件在 flush 期被一次性合并为少量 op（每 run 一条 workflowRun.updated + 1 条 row.delta）。
+      expect(flushed.payload.deltas.length).toBeLessThanOrEqual(runCount + 5);
+    }
+    clientApply(store, flushed);
+    expect(store.seq).toBe(log.events.at(-1)!.sequenceNumber);
+    expect(store.snapshot).toEqual(authoritativeSnapshot(log.events));
+    // O(K) 性能护栏：2000+ 条单窗口事件合并远低于秒级。
+    expect(elapsedMs).toBeLessThan(2_000);
+  });
+
+  it("JSON 转义字符使精确字节在 flush 期才越界时，reserveFlush 仍精确降级为 snapshot", () => {
+    const log = new EventLog();
+    const publisher = new ConversationTopicPublisher("session-1", "epoch-1", {
+      now: () => 0,
+      subscriberBufferMaxBytes: 500,
+    });
+    publisher.ingest(
+      log.push(SessionEventType.SessionCreated, { mode: "default", contextWindow: 1000 }),
+    );
+    const { ack } = publisher.subscribe({
+      connectionId: "escape-conn",
+      deliveryProfile: "continuous",
+    });
+    publisher.flush(ack.subscriptionId);
+
+    // 推入 30 轮（90 行 > 60 行 wire 尾窗）含控制字符的流式增量：
+    // 早期行的 `\u0000` 已滑出 60 行尾窗，使整批 deltas 的 JSON 转义后字节稳定超过
+    // conversationSubscriberBufferByteLimit（max(floor, snapshotUpperBound)），验证 flush 精确降级为 snapshot。
+    let lastEvt: SessionEvent | undefined;
+    for (let turn = 1; turn <= 30; turn += 1) {
+      const turnId = `esc-${turn}`;
+      publisher.ingest(
+        log.push(SessionEventType.TurnStarted, { turnNumber: turn, input: `q${turn}` }, { turnId }),
+      );
+      publisher.ingest(
+        log.push(
+          SessionEventType.ModelStreaming,
+          { kind: "text_start", delta: "", done: false },
+          { turnId },
+        ),
+      );
+      publisher.ingest(
+        log.push(
+          SessionEventType.ModelStreaming,
+          { kind: "text_delta", delta: "\u0000".repeat(120), done: false },
+          { turnId },
+        ),
+      );
+      lastEvt = log.push(
+        SessionEventType.TurnComplete,
+        { response: "r", tokenCount: 1, toolCallCount: 0, duration: 1, resultType: "success" },
+        { turnId },
+      );
+      publisher.ingest(lastEvt);
+    }
+
+    const frame = publisher.flush(ack.subscriptionId);
+    expect(frame?.payload.kind).toBe("snapshot");
+    expect(frame?.toSeq).toBe(lastEvt!.sequenceNumber);
+  });
+
+  it("保留日志头部压实超过 256 次淘汰后，floorSeq 与 resume/snapshot 边界仍精确", () => {
+    const log = new EventLog();
+    const retention = 32;
+    const publisher = new ConversationTopicPublisher("session-1", "epoch-1", {
+      now: () => 0,
+      retention,
+    });
+    publisher.ingest(
+      log.push(SessionEventType.SessionCreated, { mode: "default", contextWindow: 1000 }),
+    );
+    publisher.ingest(
+      log.push(SessionEventType.TurnStarted, { turnNumber: 1, input: "ring" }, { turnId: "t1" }),
+    );
+    publisher.ingest(
+      log.push(
+        SessionEventType.ModelStreaming,
+        { kind: "text_start", delta: "", done: false },
+        { turnId: "t1" },
+      ),
+    );
+    // 推入 700 条增量（触发多次 LOG_COMPACT_THRESHOLD=256 头部压实）。
+    for (let i = 0; i < 700; i += 1) {
+      publisher.ingest(
+        log.push(
+          SessionEventType.ModelStreaming,
+          { kind: "text_delta", delta: String(i % 10), done: false },
+          { turnId: "t1" },
+        ),
+      );
+    }
+    const latestSeq = publisher.getSnapshot().seq;
+    const floorSeq = latestSeq - retention;
+
+    // 刚好在 floorSeq（保留窗下界）可无损 resume。
+    const atFloor = publisher.subscribe({
+      connectionId: "resume-ok",
+      deliveryProfile: "continuous",
+      base: { logEpoch: "epoch-1", seq: floorSeq },
+    });
+    expect(atFloor.ack.mode).toBe("resume");
+    expect(atFloor.frame?.payload.kind).toBe("deltas");
+    expect(atFloor.frame?.fromSeq).toBe(floorSeq);
+    expect(atFloor.frame?.toSeq).toBe(latestSeq);
+
+    // 早于 floorSeq 退回 snapshot。
+    const beforeFloor = publisher.subscribe({
+      connectionId: "resume-expired",
+      deliveryProfile: "continuous",
+      base: { logEpoch: "epoch-1", seq: floorSeq - 1 },
+    });
+    expect(beforeFloor.ack.mode).toBe("snapshot");
+    expect(beforeFloor.frame?.payload.kind).toBe("snapshot");
+  });
+});

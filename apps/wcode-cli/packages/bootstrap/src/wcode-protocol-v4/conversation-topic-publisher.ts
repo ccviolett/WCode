@@ -67,6 +67,9 @@ export {
   PROJECTION_TERMINAL_RESERVE_BYTES,
 } from "./materialization/index.js";
 
+/** 保留日志头部失效槽位达到该阈值且占半数以上时一次性压实，替代每次 O(N) 的 Array.shift()。 */
+const LOG_COMPACT_THRESHOLD = 256;
+
 interface LogEntry {
   seq: number;
   deltas: ConversationDelta[];
@@ -82,9 +85,14 @@ interface Subscription {
    */
   workflowRunDeltas: boolean;
   pluginDiscoveryUi: boolean;
-  /** flush buffer：push 时已过 profile 过滤与该订阅的编码，flush 时 coalesce 打帧。 */
+  /** flush buffer：push 时只做 O(1) 增量入队与粗估，逼近限额或 flush 时再一次性 coalesce 裁决。 */
   buffer: ConversationDelta[];
+  /** buffer 当前估算（或上次压缩后精确测量）的 UTF-8 字节累计数。 */
   bufferBytes: number;
+  /** 下一次触发缓冲压缩校验的 raw op 条数阈值，防止紧贴上限时每条 delta 重复全量 coalesce。 */
+  bufferNextCheckOps: number;
+  /** 下一次触发缓冲压缩校验相对 byteLimit 的额外字节迟滞余量。 */
+  bufferCheckByteSlack: number;
   /** buffer 超限后只保留恢复意图，不继续为慢订阅者积压 delta。 */
   resyncRequired: boolean;
   /** 帧区间记账水位：下一帧 fromSeq（(fromSeq, toSeq] 语义）。 */
@@ -204,6 +212,17 @@ export function appendConversationSubscriberBuffer(
   return { kind: "buffered", deltas, encodedBytes };
 }
 
+/**
+ * 单条入队 delta 的 O(单条大小) 增量字节估算，用于替代每事件重算整条缓冲的 O(K²) 开销。
+ * 精确合并与帧上界裁决在触及阈值或 flush 时统一执行，保证最终出站帧严格满足上限。
+ */
+function estimateConversationDeltaBytes(delta: ConversationDelta): number {
+  if (delta.op === "row.delta") return Buffer.byteLength(delta.append, "utf8") + 80;
+  if (delta.op === "row.removed") return 48;
+  if (delta.op === "workflowRun.removed") return 96 + delta.runId.length;
+  return utf8JsonByteLength(delta) + 1;
+}
+
 export class ConversationTopicPublisher {
   readonly topic: string;
   private projection: ProductProjection;
@@ -211,8 +230,9 @@ export class ConversationTopicPublisher {
   private readonly retention: number;
   private readonly subscriberBufferMaxOps: number;
   private readonly subscriberBufferMaxBytes: number;
-  /** 有界日志：seq 升序；resume 只在 (floorSeq, currentSeq] 内合法。 */
-  private readonly log: LogEntry[] = [];
+  /** 有界日志（头部指针 + 延迟压实，避免高频 shift 产生 O(N) 搬移）：seq 升序；resume 只在 (floorSeq, currentSeq] 内合法。 */
+  private log: LogEntry[] = [];
+  private logHead = 0;
   /** 保留窗下界：base.seq < floorSeq 的恢复请求已无法无损续传 → 只能 snapshot。 */
   private floorSeq = 0;
   private readonly subscriptions = new Map<string, Subscription>();
@@ -241,7 +261,7 @@ export class ConversationTopicPublisher {
       PROTOCOL_V4_LIMITS.subscriberBufferMaxBytes,
       "subscriberBufferMaxBytes",
     );
-    this.wireSnapshotBytesUpperBound = this.measureWireSnapshotBytes(this.getWireSnapshot());
+    this.wireSnapshotBytesUpperBound = this.getWireSnapshotLogicalBytes();
   }
 
   getSnapshot(): ConversationSnapshot {
@@ -253,7 +273,7 @@ export class ConversationTopicPublisher {
     state: NonNullable<ConversationSnapshot["runtimeInitialization"]>,
   ): void {
     this.projection.setRuntimeInitialization(state);
-    this.wireSnapshotBytesUpperBound = this.measureWireSnapshotBytes(this.getWireSnapshot());
+    this.wireSnapshotBytesUpperBound = this.getWireSnapshotLogicalBytes();
     this.appendDeltas(this.currentSeq, [
       { op: "state.updated", patch: statePatchSchema.parse(this.getSnapshot()) },
     ]);
@@ -268,7 +288,9 @@ export class ConversationTopicPublisher {
       pendingCommands,
       seq: Math.max(this.currentSeq + 1, minimumSeq),
     };
-    const bytes = this.measureWireSnapshotBytes(this.getWireSnapshot(candidate));
+    const bytes = this.measureWireSnapshotBytes(
+      conversationWireSnapshot(candidate, DELIVERY_PROFILES.continuous),
+    );
     if (bytes > PROTOCOL_V4_LIMITS.logicalFrameAssemblyMaxBytes - PROJECTION_TERMINAL_RESERVE_BYTES)
       throw new ProjectionPayloadTooLargeError(bytes);
     const deltas = this.projection.setPendingCommands(pendingCommands, minimumSeq);
@@ -278,7 +300,9 @@ export class ConversationTopicPublisher {
 
   /** 测试/闸门共用的 logical TopicFrame 字节口径（不是裸 snapshot 大小）。 */
   getWireSnapshotLogicalBytes(): number {
-    return this.measureWireSnapshotBytes(this.getWireSnapshot());
+    return this.measureWireSnapshotBytes(
+      conversationWireSnapshot(this.getSnapshot(), DELIVERY_PROFILES.continuous),
+    );
   }
 
   resolveStableForkCandidate(rowId: number): StableForkCandidateResolution {
@@ -288,7 +312,7 @@ export class ConversationTopicPublisher {
   /** config 种子注入：直改投影初值，不产 delta / 不进事件日志。语义见 ProductProjection.seedConfig。 */
   seedConfig(seed: SessionConfigSeed): void {
     this.projection.seedConfig(seed);
-    this.wireSnapshotBytesUpperBound = this.measureWireSnapshotBytes(this.getWireSnapshot());
+    this.wireSnapshotBytesUpperBound = this.getWireSnapshotLogicalBytes();
   }
 
   /** 分享导入提示是静态只读元数据，不进入 delta/revision；可在 hydration 后幂等补种。 */
@@ -296,13 +320,13 @@ export class ConversationTopicPublisher {
     source: ConversationSnapshot["sharedContextImport"] | null | undefined,
   ): void {
     this.projection.seedSharedContextImport(source);
-    this.wireSnapshotBytesUpperBound = this.measureWireSnapshotBytes(this.getWireSnapshot());
+    this.wireSnapshotBytesUpperBound = this.getWireSnapshotLogicalBytes();
   }
 
   /** usage 种子注入：冷恢复用持久化 token 水位覆盖 transcript 合成的 0 占位。 */
   seedUsage(seed: SessionUsageSeed): void {
     this.projection.seedUsage(seed);
-    this.wireSnapshotBytesUpperBound = this.measureWireSnapshotBytes(this.getWireSnapshot());
+    this.wireSnapshotBytesUpperBound = this.getWireSnapshotLogicalBytes();
   }
 
   /** cold hydration 的 store-verified subagent manifest，不产 delta。 */
@@ -312,24 +336,7 @@ export class ConversationTopicPublisher {
   ): void {
     if (workflows !== undefined) this.projection.seedWorkflowActivityHistory(workflows);
     if (seed) this.projection.seedSubagents(seed);
-    this.wireSnapshotBytesUpperBound = this.measureWireSnapshotBytes(this.getWireSnapshot());
-  }
-
-  /**
-   * 下发用快照：rows 只带尾部窗口（snapshotTailWindowRows），
-   * totalCount/firstRowId 保留全序口径——客户端以 `window[0].rowId === firstRowId`
-   * 判定已到顶，更早历史经 rows/range 游标拉取。投影内部快照保持全量
-   * （rows/range 数据源 + findRow/messageId 锚点都依赖它），只在打帧边界截断。
-   */
-  private getWireSnapshot(snapshot = this.projection.getSnapshot()): ConversationSnapshot {
-    return this.getWireSnapshotForProfile(DELIVERY_PROFILES.continuous, snapshot);
-  }
-
-  private getWireSnapshotForProfile(
-    profile: DeliveryProfile,
-    snapshot = this.getSnapshot(),
-  ): ConversationSnapshot {
-    return conversationWireSnapshot(snapshot, profile);
+    this.wireSnapshotBytesUpperBound = this.getWireSnapshotLogicalBytes();
   }
 
   /**
@@ -340,7 +347,7 @@ export class ConversationTopicPublisher {
    */
   private getWireSnapshotForSubscription(subscription: Subscription): ConversationSnapshot {
     const snapshot = pluginInstallSnapshotForConnection(
-      this.getWireSnapshotForProfile(subscription.profile),
+      conversationWireSnapshot(this.getSnapshot(), subscription.profile),
       subscription.pluginDiscoveryUi,
     );
     if (subscription.workflowRunDeltas || snapshot.workflowRuns === undefined) return snapshot;
@@ -469,28 +476,93 @@ export class ConversationTopicPublisher {
 
   private appendDeltas(seq: number, deltas: ConversationDelta[]): void {
     this.log.push({ seq, deltas });
-    while (this.log.length > this.retention) {
-      const evicted = this.log.shift();
+    while (this.log.length - this.logHead > this.retention) {
+      const evicted = this.log[this.logHead];
+      // 立即释放已过期条目的对象引用，再按阈值批量压实头部，避免每次 shift 的 O(N) 数组拷贝。
+      this.log[this.logHead] = undefined as unknown as LogEntry;
+      this.logHead += 1;
       if (evicted) this.floorSeq = evicted.seq;
     }
+    if (this.logHead >= LOG_COMPACT_THRESHOLD && this.logHead * 2 >= this.log.length) {
+      this.log = this.log.slice(this.logHead);
+      this.logHead = 0;
+    }
     if (deltas.length === 0) return;
+    const byteLimit = conversationSubscriberBufferByteLimit(
+      this.subscriberBufferMaxBytes,
+      this.wireSnapshotBytesUpperBound,
+    );
     for (const subscription of this.subscriptions.values()) {
       if (subscription.resyncRequired) continue;
       const filtered = this.encodeDeltasForSubscription(deltas, subscription);
-      const next = appendConversationSubscriberBuffer(
-        subscription.buffer,
-        filtered,
-        this.subscriberBufferLimits(),
-      );
-      if (next.kind === "overflow") {
-        subscription.buffer = [];
-        subscription.bufferBytes = 0;
-        subscription.resyncRequired = true;
-        continue;
+      if (filtered.length === 0) continue;
+      // 修复原因：原先每条事件都对整个 subscriber buffer 调用 coalesceConversationDeltas +
+      // utf8JsonByteLength，100 并发 DWF 高频刷屏时退化为 O(K²) CPU 热点；改为增量估算并在
+      // 逼近限额或 flush 时一次性合并校验，将单窗口复杂度压回 O(K)。
+      for (const delta of filtered) {
+        subscription.buffer.push(delta);
+        subscription.bufferBytes += estimateConversationDeltaBytes(delta);
       }
-      subscription.buffer = next.deltas;
-      subscription.bufferBytes = next.encodedBytes;
+      if (
+        subscription.buffer.length > subscription.bufferNextCheckOps ||
+        subscription.bufferBytes > byteLimit + subscription.bufferCheckByteSlack
+      ) {
+        this.compactAndCheckSubscriberBuffer(subscription, byteLimit);
+      }
     }
+  }
+
+  private resetSubscriberBuffer(subscription: Subscription): void {
+    subscription.buffer = [];
+    subscription.bufferBytes = 0;
+    subscription.bufferNextCheckOps = this.subscriberBufferMaxOps;
+    subscription.bufferCheckByteSlack = 0;
+  }
+
+  /**
+   * 仅在 raw op 数量或估算字节触及检查水位时执行一次真实合并与精确测量：
+   * 若合并后仍超限，立即标记 `resyncRequired` 并释放缓冲，避免慢订阅者无界堆积；
+   * 若合并后回到限额内，更新精确值并抬升下一次检查迟滞水位，避免紧贴上限时反复全量重算。
+   */
+  private compactAndCheckSubscriberBuffer(subscription: Subscription, byteLimit: number): void {
+    const coalesced = coalesceConversationDeltas(subscription.buffer);
+    const exactBytes =
+      coalesced.length > this.subscriberBufferMaxOps
+        ? Number.POSITIVE_INFINITY
+        : utf8JsonByteLength({ kind: "deltas", deltas: coalesced });
+    if (exactBytes > byteLimit) {
+      this.resetSubscriberBuffer(subscription);
+      subscription.resyncRequired = true;
+      return;
+    }
+    subscription.buffer = coalesced;
+    subscription.bufferBytes = exactBytes;
+    subscription.bufferNextCheckOps = Math.max(
+      this.subscriberBufferMaxOps,
+      coalesced.length + Math.max(64, Math.floor(this.subscriberBufferMaxOps / 4)),
+    );
+    subscription.bufferCheckByteSlack = Math.max(
+      0,
+      exactBytes + Math.max(4096, Math.floor(byteLimit / 8)) - byteLimit,
+    );
+  }
+
+  private collectLogDeltasAfter(baseSeq: number): ConversationDelta[] {
+    const collected: ConversationDelta[] = [];
+    for (let index = this.logHead; index < this.log.length; index += 1) {
+      const entry = this.log[index];
+      if (entry && entry.seq > baseSeq) collected.push(...entry.deltas);
+    }
+    return collected;
+  }
+
+  private createHydrationCandidate(): ConversationTopicPublisher {
+    return new ConversationTopicPublisher(this.sessionId, this.logEpoch, {
+      now: this.now,
+      retention: this.retention,
+      subscriberBufferMaxOps: this.subscriberBufferMaxOps,
+      subscriberBufferMaxBytes: this.subscriberBufferMaxBytes,
+    });
   }
 
   /**
@@ -507,28 +579,19 @@ export class ConversationTopicPublisher {
     // 重放不能先清空当前 projection/log/subscription delivery，再逐条 replay：
     // 任一普通 reducer 异常都会把 topic 留在半重放状态。候选 publisher 不承接订阅，
     // 完整 replay（含 logical size 校验）成功后才一次 adopt 权威数据面。
-    let candidate = new ConversationTopicPublisher(this.sessionId, this.logEpoch, {
-      now: this.now,
-      retention: this.retention,
-      subscriberBufferMaxOps: this.subscriberBufferMaxOps,
-      subscriberBufferMaxBytes: this.subscriberBufferMaxBytes,
-    });
+    let candidate = this.createHydrationCandidate();
     const usedBatchHydration = candidate.tryBatchHydration(events);
     if (!usedBatchHydration) {
       // 保守上界超限不代表权威 projection 一定超限；重新从空候选走原逐事件原子
       // admission，保留 16MiB fail-closed 与“拒绝单个 oversize 后继续终态”的旧语义。
-      candidate = new ConversationTopicPublisher(this.sessionId, this.logEpoch, {
-        now: this.now,
-        retention: this.retention,
-        subscriberBufferMaxOps: this.subscriberBufferMaxOps,
-        subscriberBufferMaxBytes: this.subscriberBufferMaxBytes,
-      });
+      candidate = this.createHydrationCandidate();
       for (const event of events) {
         try {
           candidate.ingest(event);
         } catch (error) {
-          if (!(error instanceof ProjectionPayloadTooLargeError)) throw error;
-          if (!options.onPayloadTooLarge) throw error;
+          if (!(error instanceof ProjectionPayloadTooLargeError) || !options.onPayloadTooLarge) {
+            throw error;
+          }
           options.onPayloadTooLarge(error);
         }
       }
@@ -577,7 +640,7 @@ export class ConversationTopicPublisher {
         if (JSON.stringify(row) !== JSON.stringify(previous.rows.window[index]))
           deltas.push({ op: "row.upserted", row });
       });
-      this.wireSnapshotBytesUpperBound = this.measureWireSnapshotBytes(this.getWireSnapshot());
+      this.wireSnapshotBytesUpperBound = this.getWireSnapshotLogicalBytes();
       this.appendDeltas(current.seq, deltas);
       return;
     }
@@ -587,17 +650,19 @@ export class ConversationTopicPublisher {
       // 用逐事件旧快照的中间 base 续这份日志，batch 从未持有的旧 canEdit/canRetry 无法被
       // 定点撤销。rehydrate 本来就要求所有现有订阅 resync，因此在当前 seq 建立 snapshot
       // recovery boundary；此后新事件仍从该水位正常 resume，不改变 replayable 恢复语义。
-      this.log.splice(0, this.log.length);
+      this.log = [];
+      this.logHead = 0;
       this.floorSeq = candidate.currentSeq;
     } else {
       // strict fallback 没有延迟 materialization，完整保留原有 retained-log 恢复语义。
-      this.log.splice(0, this.log.length, ...candidate.log);
+      this.log =
+        candidate.logHead === 0 ? [...candidate.log] : candidate.log.slice(candidate.logHead);
+      this.logHead = 0;
       this.floorSeq = candidate.floorSeq;
     }
     this.wireSnapshotBytesUpperBound = candidate.wireSnapshotBytesUpperBound;
     for (const subscription of this.subscriptions.values()) {
-      subscription.buffer = [];
-      subscription.bufferBytes = 0;
+      this.resetSubscriberBuffer(subscription);
       subscription.resyncRequired = true;
       subscription.sentSeq = 0;
       // adopt 后旧 projection 上预留的帧不可再 commit；失败 replay 从未触碰该 reservation。
@@ -649,6 +714,8 @@ export class ConversationTopicPublisher {
       pluginDiscoveryUi: params.pluginDiscoveryUi === true,
       buffer: [],
       bufferBytes: 0,
+      bufferNextCheckOps: this.subscriberBufferMaxOps,
+      bufferCheckByteSlack: 0,
       resyncRequired: false,
       sentSeq: 0,
       inFlight: null,
@@ -680,62 +747,39 @@ export class ConversationTopicPublisher {
       ? previousSubscription.pluginDiscoveryUi === subscription.pluginDiscoveryUi
       : !this.getSnapshot().pendingInteractions.some((item) => item.kind === "pluginInstall");
     const base = sameProjection ? params.base : undefined;
-    const resumable =
-      base !== undefined &&
-      base.logEpoch === this.logEpoch &&
-      base.seq >= this.floorSeq &&
-      base.seq <= this.currentSeq;
-
-    if (!resumable) {
-      const reservation = this.reserveFrame(
+    if (!this.isResumableBase(base)) {
+      return this.subscribeResult(
         subscription,
-        {
-          ...this.frameShell(subscription),
-          fromSeq: 0,
-          toSeq: this.currentSeq,
-          payload: {
-            kind: "snapshot",
-            snapshot: this.getWireSnapshotForSubscription(subscription),
-          },
-        },
-        false,
-        "initial",
+        "snapshot",
+        this.reserveFrame(subscription, 0, this.snapshotPayload(subscription), false, "initial"),
+        rollback,
       );
-      return this.subscribeResult(this.ackFor(subscription, "snapshot"), reservation, rollback);
     }
 
     // resume：保留窗内 (base.seq, current] 重放，与在线续流同一条 filter→编码→coalesce 管线。
-    const replay = coalesceConversationDeltas(
-      this.encodeDeltasForSubscription(
-        this.log.flatMap((entry) => (entry.seq > base.seq ? entry.deltas : [])),
-        subscription,
-      ),
-    );
-    if (base.seq === this.currentSeq) {
-      subscription.sentSeq = base.seq;
-      return this.subscribeResult(this.ackFor(subscription, "resume"), null, () => false);
-    }
     subscription.sentSeq = base.seq;
-    const reservation = this.reserveFrame(
+    if (base.seq === this.currentSeq) {
+      return this.subscribeResult(subscription, "resume", null, () => false);
+    }
+    const replay = this.replayDeltasSince(base.seq, subscription);
+    return this.subscribeResult(
       subscription,
-      {
-        ...this.frameShell(subscription),
-        fromSeq: base.seq,
-        toSeq: this.currentSeq,
-        payload: { kind: "deltas", deltas: replay },
-      },
-      false,
-      "initial",
+      "resume",
+      this.reserveFrame(
+        subscription,
+        base.seq,
+        { kind: "deltas", deltas: replay },
+        false,
+        "initial",
+      ),
+      rollback,
     );
-    return this.subscribeResult(this.ackFor(subscription, "resume"), reservation, rollback);
   }
 
   unsubscribe(subscriptionId: string, connectionId?: string): void {
     const subscription = this.subscriptions.get(subscriptionId);
-    if (!subscription) return;
-    if (connectionId !== undefined && subscription.connectionId !== connectionId) {
+    if (!subscription || (connectionId !== undefined && subscription.connectionId !== connectionId))
       return;
-    }
     this.subscriptions.delete(subscriptionId);
     if (this.subscriptionIdByConnection.get(subscription.connectionId) === subscriptionId) {
       this.subscriptionIdByConnection.delete(subscription.connectionId);
@@ -768,36 +812,32 @@ export class ConversationTopicPublisher {
     if (!subscription) return null;
     if (subscription.inFlight) return subscription.inFlight;
     if (subscription.resyncRequired) {
-      subscription.buffer = [];
-      subscription.bufferBytes = 0;
-      return this.reserveFrame(
-        subscription,
-        {
-          ...this.frameShell(subscription),
-          fromSeq: 0,
-          toSeq: this.currentSeq,
-          payload: {
-            kind: "snapshot",
-            snapshot: this.getWireSnapshotForSubscription(subscription),
-          },
-        },
-        true,
-        "online",
-      );
+      this.resetSubscriberBuffer(subscription);
+      return this.reserveFrame(subscription, 0, this.snapshotPayload(subscription), true, "online");
     }
-    if (subscription.buffer.length === 0 && subscription.sentSeq === this.currentSeq) {
-      return null;
+    if (subscription.buffer.length === 0 && subscription.sentSeq === this.currentSeq) return null;
+    const byteLimit = conversationSubscriberBufferByteLimit(
+      this.subscriberBufferMaxBytes,
+      this.wireSnapshotBytesUpperBound,
+    );
+    const deltas =
+      subscription.buffer.length === 0 ? [] : coalesceConversationDeltas(subscription.buffer);
+    const overflowed =
+      deltas.length > this.subscriberBufferMaxOps ||
+      (deltas.length > 0 && utf8JsonByteLength({ kind: "deltas", deltas }) > byteLimit);
+    this.resetSubscriberBuffer(subscription);
+    if (overflowed) {
+      // flush 期精确裁决发现超限时立即切换 snapshot 恢复态，防止 inFlight 期间新 delta 继续堆积。
+      subscription.resyncRequired = true;
+      return this.reserveFrame(subscription, 0, this.snapshotPayload(subscription), true, "online");
     }
-    const deltas = subscription.buffer;
-    const frame: ConversationTopicFrame = {
-      ...this.frameShell(subscription),
-      fromSeq: subscription.sentSeq,
-      toSeq: this.currentSeq,
-      payload: { kind: "deltas", deltas },
-    };
-    subscription.buffer = [];
-    subscription.bufferBytes = 0;
-    return this.reserveFrame(subscription, frame, false, "online");
+    return this.reserveFrame(
+      subscription,
+      subscription.sentSeq,
+      { kind: "deltas", deltas },
+      false,
+      "online",
+    );
   }
 
   /** 旧单测便利面；生产 gateway 必须 reserve 后在 emit-all 成功才 commit。 */
@@ -830,63 +870,48 @@ export class ConversationTopicPublisher {
     // 旧 resync 会先 commit 当前 reservation，再基于服务端 sentSeq 发 snapshot，
     // 这会把客户端未收到的帧误记为已送达。same-sub recovery 必须直接 supersede。
     subscription.inFlight = null;
-    subscription.buffer = [];
-    subscription.bufferBytes = 0;
+    this.resetSubscriberBuffer(subscription);
     subscription.resyncRequired = false;
 
-    const base = request.base;
-    const resumable =
-      !request.forceSnapshot &&
-      base !== null &&
-      base.logEpoch === this.logEpoch &&
-      base.seq >= this.floorSeq &&
-      base.seq <= this.currentSeq;
-
-    if (!resumable) {
-      subscription.sentSeq = 0;
-      const reservation = this.reserveFrame(
-        subscription,
-        {
-          ...this.frameShell(subscription),
-          fromSeq: 0,
-          toSeq: this.currentSeq,
-          payload: {
-            kind: "snapshot",
-            snapshot: this.getWireSnapshotForSubscription(subscription),
-          },
-        },
-        false,
-        "recovery",
-      );
-      return this.subscribeResult(
-        this.ackFor(subscription, "snapshot"),
-        reservation,
-        this.resyncRollback(subscription, reservation, previous),
-      );
-    }
-
-    subscription.sentSeq = base.seq;
-    const replay = coalesceConversationDeltas(
-      this.encodeDeltasForSubscription(
-        this.log.flatMap((entry) => (entry.seq > base.seq ? entry.deltas : [])),
-        subscription,
-      ),
-    );
+    const base = request.forceSnapshot ? undefined : (request.base ?? undefined);
+    const resumable = this.isResumableBase(base);
+    subscription.sentSeq = resumable ? base.seq : 0;
+    const payload = resumable
+      ? ({ kind: "deltas", deltas: this.replayDeltasSince(base.seq, subscription) } as const)
+      : this.snapshotPayload(subscription);
     const reservation = this.reserveFrame(
       subscription,
-      {
-        ...this.frameShell(subscription),
-        fromSeq: base.seq,
-        toSeq: this.currentSeq,
-        payload: { kind: "deltas", deltas: replay },
-      },
+      subscription.sentSeq,
+      payload,
       false,
       "recovery",
     );
     return this.subscribeResult(
-      this.ackFor(subscription, "resume"),
+      subscription,
+      resumable ? "resume" : "snapshot",
       reservation,
       this.resyncRollback(subscription, reservation, previous),
+    );
+  }
+
+  private isResumableBase(
+    base: { logEpoch: string; seq: number } | undefined,
+  ): base is { logEpoch: string; seq: number } {
+    return (
+      base !== undefined &&
+      base.logEpoch === this.logEpoch &&
+      base.seq >= this.floorSeq &&
+      base.seq <= this.currentSeq
+    );
+  }
+
+  private snapshotPayload(subscription: Subscription): ConversationTopicFrame["payload"] {
+    return { kind: "snapshot", snapshot: this.getWireSnapshotForSubscription(subscription) };
+  }
+
+  private replayDeltasSince(baseSeq: number, subscription: Subscription): ConversationDelta[] {
+    return coalesceConversationDeltas(
+      this.encodeDeltasForSubscription(this.collectLogDeltasAfter(baseSeq), subscription),
     );
   }
 
@@ -907,34 +932,25 @@ export class ConversationTopicPublisher {
       ) {
         return false;
       }
-      const recoveryBuffer = subscription.buffer;
-      const recoveryResyncRequired = subscription.resyncRequired;
-      const merged = appendConversationSubscriberBuffer(
-        previous.buffer,
-        recoveryBuffer,
-        this.subscriberBufferLimits(),
-      );
-      if (merged.kind === "overflow" || previous.resyncRequired || recoveryResyncRequired) {
-        subscription.buffer = [];
-        subscription.bufferBytes = 0;
+      const merged = appendConversationSubscriberBuffer(previous.buffer, subscription.buffer, {
+        maxOps: this.subscriberBufferMaxOps,
+        maxBytes: this.subscriberBufferMaxBytes,
+        snapshotBytesUpperBound: this.wireSnapshotBytesUpperBound,
+      });
+      if (merged.kind === "overflow" || previous.resyncRequired || subscription.resyncRequired) {
+        this.resetSubscriberBuffer(subscription);
         subscription.resyncRequired = true;
       } else {
         subscription.buffer = merged.deltas;
         subscription.bufferBytes = merged.encodedBytes;
+        subscription.bufferNextCheckOps = this.subscriberBufferMaxOps;
+        subscription.bufferCheckByteSlack = 0;
         subscription.resyncRequired = false;
       }
       subscription.sentSeq = previous.sentSeq;
       subscription.inFlight = previous.inFlight;
       rolledBack = true;
       return true;
-    };
-  }
-
-  private subscriberBufferLimits(): ConversationSubscriberBufferLimits {
-    return {
-      maxOps: this.subscriberBufferMaxOps,
-      maxBytes: this.subscriberBufferMaxBytes,
-      snapshotBytesUpperBound: this.wireSnapshotBytesUpperBound,
     };
   }
 
@@ -950,10 +966,19 @@ export class ConversationTopicPublisher {
 
   private reserveFrame(
     subscription: Subscription,
-    frame: ConversationTopicFrame,
+    fromSeq: number,
+    payload: ConversationTopicFrame["payload"],
     snapshotRecovery: boolean,
     deliveryKind: TopicFrameDeliveryKind,
   ): TopicFrameReservation<ConversationTopicFrame> {
+    const frame: ConversationTopicFrame = {
+      topic: this.topic,
+      subscriptionId: subscription.subscriptionId,
+      sentAt: this.now(),
+      fromSeq,
+      toSeq: this.currentSeq,
+      payload,
+    };
     let committed = false;
     const reservation: TopicFrameReservation<ConversationTopicFrame> = {
       deliveryKind,
@@ -984,12 +1009,13 @@ export class ConversationTopicPublisher {
   }
 
   private subscribeResult(
-    ack: SubscribeAck,
+    subscription: Subscription,
+    mode: SubscribeAck["mode"],
     reservation: TopicFrameReservation<ConversationTopicFrame> | null,
     rollback: () => boolean,
   ): ConversationSubscribeResult {
     return {
-      ack,
+      ack: { subscriptionId: subscription.subscriptionId, mode, logEpoch: this.logEpoch },
       reservation,
       rollback,
       // 兼容旧 publisher 单测：读 frame 即表示本地 transport 已接受。
@@ -998,24 +1024,6 @@ export class ConversationTopicPublisher {
         reservation?.commit();
         return reservation?.frame ?? null;
       },
-    };
-  }
-
-  private ackFor(subscription: Subscription, mode: SubscribeAck["mode"]): SubscribeAck {
-    return {
-      subscriptionId: subscription.subscriptionId,
-      mode,
-      logEpoch: this.logEpoch,
-    };
-  }
-
-  private frameShell(
-    subscription: Subscription,
-  ): Pick<ConversationTopicFrame, "topic" | "subscriptionId" | "sentAt"> {
-    return {
-      topic: this.topic,
-      subscriptionId: subscription.subscriptionId,
-      sentAt: this.now(),
     };
   }
 }

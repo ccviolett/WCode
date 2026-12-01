@@ -1,7 +1,52 @@
 import { useEffect, useRef, useState } from "react";
-import type { V4ConversationWorkflowRunSummary } from "@wcode/shared/wcode-protocol-v4";
+import type {
+  V4ConversationWorkflowRunsParams,
+  V4ConversationWorkflowRunsResult,
+  V4ConversationWorkflowRunSummary,
+} from "@wcode/shared/wcode-protocol-v4";
 import { logger } from "@/logger.js";
 import { useV4Conversation } from "@/v4/V4ConversationContext.js";
+
+/**
+ * 同会话 `refreshKey` 抖动防抖窗口（Spec 001 AC-009）：
+ * 百并发批量创建或结算 run 时，短窗内多次抬升 `refreshKey` 合并为一次分页读。
+ */
+const WORKFLOW_RUN_SUMMARIES_REFRESH_DEBOUNCE_MS = 200;
+
+type WorkflowRunsFetcher = (
+  params: V4ConversationWorkflowRunsParams,
+) => Promise<V4ConversationWorkflowRunsResult>;
+
+/**
+ * 进程/页面内按 `(fetcher, sessionId, limit)` 合并在途查询（Spec 001 AC-009）：
+ * 状态胶囊与目录侧栏共享同一会话上下文时，合并为单次 RPC 往返，消除双倍读风暴。
+ */
+const inFlightWorkflowRunQueries = new WeakMap<
+  WorkflowRunsFetcher,
+  Map<string, Promise<V4ConversationWorkflowRunsResult>>
+>();
+
+function fetchWorkflowRunsDeduped(
+  workflowRuns: WorkflowRunsFetcher,
+  params: { sessionId: string; limit?: number },
+): Promise<V4ConversationWorkflowRunsResult> {
+  let byKey = inFlightWorkflowRunQueries.get(workflowRuns);
+  if (!byKey) {
+    byKey = new Map();
+    inFlightWorkflowRunQueries.set(workflowRuns, byKey);
+  }
+  const key = `${params.sessionId}\0${params.limit ?? ""}`;
+  const existing = byKey.get(key);
+  if (existing) return existing;
+  const request = workflowRuns(params).finally(() => {
+    const current = inFlightWorkflowRunQueries.get(workflowRuns);
+    if (current?.get(key) === request) {
+      current.delete(key);
+    }
+  });
+  byKey.set(key, request);
+  return request;
+}
 
 /**
  * dwf run 的发现查询。
@@ -79,6 +124,7 @@ export function useWorkflowRunJournalSummaries(options: {
    */
   const settledRef = useRef<{
     sessionId: string;
+    limit: number | undefined;
     refreshKey: number | string | undefined;
     summaries: readonly V4ConversationWorkflowRunSummary[] | null;
   } | null>(null);
@@ -99,38 +145,62 @@ export function useWorkflowRunJournalSummaries(options: {
       return;
     }
     const settled = settledRef.current;
-    if (settled?.sessionId === sessionId && settled.refreshKey === refreshKey) {
+    const sameSessionAndLimit =
+      settled !== null && settled.sessionId === sessionId && settled.limit === limit;
+    if (sameSessionAndLimit && settled.refreshKey === refreshKey) {
       // 已有答案：`live` 抬升不再多打一次 RPC（活 run 归投影，journal 只补历史）。
       setSummaries(settled.summaries);
       return;
     }
-    // 换会话：上一个会话的 run 拿来给这个会话的卡片做 join 就是错的 join。
-    // （`refreshKey` 抬升走的是同一条路：清空 → 重取，新答案落地前不显示旧的。）
-    setSummaries(undefined);
+    // 换会话或首次拉取：必须清空上一会话的数据，避免串会话 join。
+    // 同会话 `refreshKey` 刷新（Spec 001 AC-009 / UX-003）：保留上一份 summaries 不闪空，
+    // 并做 200ms 防抖合并批量启停引起的高频重取。
+    if (!sameSessionAndLimit) {
+      setSummaries(undefined);
+    }
     let alive = true;
-    workflowRuns({ sessionId, ...(limit === undefined ? {} : { limit }) }).then(
-      (result) => {
-        if (!alive) return;
-        settledRef.current = { sessionId, refreshKey, summaries: result.runs };
-        setSummaries(result.runs);
-      },
-      (error: unknown) => {
-        if (!alive) return;
-        if (isWorkflowRunsCapabilityMissing(error)) {
-          capabilityMissingSessionRef.current = sessionId;
-        } else {
+    let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const runQuery = () => {
+      fetchWorkflowRunsDeduped(workflowRuns, {
+        sessionId,
+        ...(limit === undefined ? {} : { limit }),
+      }).then(
+        (result) => {
+          if (!alive) return;
+          settledRef.current = { sessionId, limit, refreshKey, summaries: result.runs };
+          setSummaries(result.runs);
+        },
+        (error: unknown) => {
+          if (!alive) return;
+          if (isWorkflowRunsCapabilityMissing(error)) {
+            capabilityMissingSessionRef.current = sessionId;
+            setSummaries(null);
+            return;
+          }
           // 冷会话是这里最常见的一种，`live` 抬升时会自动再来一次；日志留痕便于排查其余。
           logger.warn("[workflow-run] 读取 run 摘要失败（journal 回退暂缺）", {
             error: error instanceof Error ? error.message : String(error),
             live,
             sessionId,
           });
-        }
-        setSummaries(null);
-      },
-    );
+          // 同会话后台刷新遇瞬态失败时保留旧摘要，避免目录与计数闪现「无法列出」。
+          if (!sameSessionAndLimit || settled.summaries === null) {
+            setSummaries(null);
+          }
+        },
+      );
+    };
+
+    if (sameSessionAndLimit) {
+      debounceTimer = setTimeout(runQuery, WORKFLOW_RUN_SUMMARIES_REFRESH_DEBOUNCE_MS);
+    } else {
+      runQuery();
+    }
+
     return () => {
       alive = false;
+      if (debounceTimer !== undefined) clearTimeout(debounceTimer);
     };
   }, [enabled, limit, live, refreshKey, sessionId, workflowRuns]);
 

@@ -1,6 +1,11 @@
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
-import { CONTEXT_SOURCE_INSTRUCTIONS_READ_FAILED } from "@wcode/contracts";
+import {
+  CONTEXT_SOURCE_INSTRUCTIONS_READ_FAILED,
+  type ContextSourcePort,
+  type ContextSourceRequest,
+  type SkillPort,
+} from "@wcode/contracts";
 import {
   isFileSystemPortError,
   traceContextToLogContext,
@@ -45,68 +50,255 @@ import {
 
 export { buildContextHistoryEntries };
 
+// 与 bootstrap 的共享只读上下文包装端口共用同一标记：若调用方已注入缓存端口，core 不再做第二层缓存，
+// 保证“单一缓存所有者（One Owner）”；若直接以原始端口构造多个 workflow_child AgentRuntime，
+// 则由下方 WeakMap 提供同语义的 30s TTL + single-flight 去重（Spec 001 AC-005）。
+const WORKFLOW_CHILD_CACHED_PORT_SYMBOL = Symbol.for("wcode.workflowChildCachedPort");
+const WORKFLOW_CONTEXT_SNAPSHOT_TTL_MS = 30_000;
+
+interface SharedReadOnlyCacheEntry<T> {
+  capturedAt?: number;
+  value?: T;
+  inFlight?: Promise<T>;
+}
+
+const contextInitInFlight = new WeakMap<AgentRuntimeInternal, Promise<void>>();
+const workflowContextCacheByPort = new WeakMap<
+  ContextSourcePort,
+  Map<string, SharedReadOnlyCacheEntry<ContextSourceSnapshot>>
+>();
+const workflowSkillCacheByPort = new WeakMap<
+  SkillPort,
+  Map<string, SharedReadOnlyCacheEntry<SkillLoadOutcome>>
+>();
+
+function isWorkflowChildTask(taskType: AgentRuntimeInternal["config"]["taskType"]): boolean {
+  return taskType === "workflow_child" || taskType === "nested_workflow_child";
+}
+
+function isAlreadyCachedWorkflowPort(port: object): boolean {
+  return (port as Record<symbol, unknown>)[WORKFLOW_CHILD_CACHED_PORT_SYMBOL] === true;
+}
+
+function cloneContextSourceSnapshot(snapshot: ContextSourceSnapshot): ContextSourceSnapshot {
+  return {
+    ...snapshot,
+    envInfo: {
+      ...snapshot.envInfo,
+      ...(snapshot.envInfo.gitStatusLines
+        ? { gitStatusLines: [...snapshot.envInfo.gitStatusLines] }
+        : {}),
+      ...(snapshot.envInfo.recentCommits
+        ? { recentCommits: [...snapshot.envInfo.recentCommits] }
+        : {}),
+    },
+    ...(snapshot.userInstructions
+      ? {
+          userInstructions: {
+            ...snapshot.userInstructions,
+            ...(snapshot.userInstructions.sources
+              ? {
+                  sources: snapshot.userInstructions.sources.map((source) => ({ ...source })),
+                }
+              : {}),
+          },
+        }
+      : {}),
+    ...(snapshot.projectContext
+      ? {
+          projectContext: {
+            ...snapshot.projectContext,
+            ...(snapshot.projectContext.scripts
+              ? { scripts: { ...snapshot.projectContext.scripts } }
+              : {}),
+            ...(snapshot.projectContext.buildFiles
+              ? { buildFiles: [...snapshot.projectContext.buildFiles] }
+              : {}),
+          },
+        }
+      : {}),
+    diagnostics: snapshot.diagnostics.map((diagnostic) => ({ ...diagnostic })),
+  };
+}
+
+function cloneSkillLoadOutcome(outcome: SkillLoadOutcome): SkillLoadOutcome {
+  return {
+    skills: outcome.skills.map((skill) => ({ ...skill })),
+    diagnostics: outcome.diagnostics.map((diagnostic) => ({ ...diagnostic })),
+    totalDiscovered: outcome.totalDiscovered,
+  };
+}
+
+async function resolveWithSingleFlightTtl<TPort extends object, TValue>(
+  cacheByPort: WeakMap<TPort, Map<string, SharedReadOnlyCacheEntry<TValue>>>,
+  port: TPort,
+  key: string,
+  now: () => number,
+  loader: () => Promise<TValue>,
+): Promise<TValue> {
+  let entries = cacheByPort.get(port);
+  if (!entries) {
+    entries = new Map();
+    cacheByPort.set(port, entries);
+  }
+  const existing = entries.get(key);
+  if (
+    existing?.value !== undefined &&
+    existing.capturedAt !== undefined &&
+    now() - existing.capturedAt < WORKFLOW_CONTEXT_SNAPSHOT_TTL_MS
+  ) {
+    return existing.value;
+  }
+  if (existing?.inFlight !== undefined) {
+    return existing.inFlight;
+  }
+  const entry: SharedReadOnlyCacheEntry<TValue> = existing ?? {};
+  entries.set(key, entry);
+  const flight = loader().then(
+    (value) => {
+      entry.value = value;
+      entry.capturedAt = now();
+      entry.inFlight = undefined;
+      return value;
+    },
+    (error) => {
+      entry.inFlight = undefined;
+      if (entry.value === undefined) {
+        entries.delete(key);
+      }
+      throw error;
+    },
+  );
+  entry.inFlight = flight;
+  return flight;
+}
+
+function buildWorkflowContextCacheKey(
+  parentSessionId: string,
+  request: ContextSourceRequest,
+): string {
+  const instructions = request.userInstructions;
+  const instructionsKey = instructions
+    ? JSON.stringify({
+        workingDirectory: resolve(instructions.workingDirectory),
+        projectRoot: instructions.projectRoot ? resolve(instructions.projectRoot) : undefined,
+        priorityFiles: instructions.priorityFiles,
+        maxBytes: instructions.maxBytes,
+      })
+    : "";
+  return [
+    parentSessionId,
+    resolve(request.workingDirectory),
+    request.effectiveShellDisplayName ?? "",
+    request.currentDate ?? "",
+    instructionsKey,
+  ].join("\0");
+}
+
+async function resolveInitialContextSources(
+  runtime: AgentRuntimeInternal,
+  port: ContextSourcePort,
+  request: ContextSourceRequest,
+): Promise<ContextSourceSnapshot> {
+  const parentSessionId = runtime.config.parentSessionId;
+  if (
+    !isWorkflowChildTask(runtime.config.taskType) ||
+    !parentSessionId ||
+    isAlreadyCachedWorkflowPort(port) ||
+    request.envInfo !== undefined ||
+    request.projectContext !== undefined
+  ) {
+    return port.resolveContextSources(request, { signal: undefined });
+  }
+  const key = buildWorkflowContextCacheKey(parentSessionId, request);
+  const snapshot = await resolveWithSingleFlightTtl(
+    workflowContextCacheByPort,
+    port,
+    key,
+    () => runtime.now().getTime(),
+    () => port.resolveContextSources(request, { signal: undefined }),
+  );
+  return cloneContextSourceSnapshot(snapshot);
+}
+
 export async function ensureContextInitialized(
   this: AgentRuntimeInternal,
   traceContext: TraceContext,
   model?: Model,
 ): Promise<void> {
   if (this.contextInitialized) return;
+  const existingInit = contextInitInFlight.get(this);
+  if (existingInit) {
+    return existingInit;
+  }
+  const initPromise = runEnsureContextInitialized(this, traceContext, model).finally(() => {
+    if (contextInitInFlight.get(this) === initPromise) {
+      contextInitInFlight.delete(this);
+    }
+  });
+  contextInitInFlight.set(this, initPromise);
+  return initPromise;
+}
 
-  const shellDisplayName = getContextSourceShellDisplayName(this);
+async function runEnsureContextInitialized(
+  runtime: AgentRuntimeInternal,
+  traceContext: TraceContext,
+  model?: Model,
+): Promise<void> {
+  if (runtime.contextInitialized) return;
+
+  const shellDisplayName = getContextSourceShellDisplayName(runtime);
   // child 的快照只由父级传下的配置组成（envInfo、日期、指令快照），端口只留给 cd 之后的环境探测。
   // 修复原因：child 持有父级端口后在这里走完整解析，会重新查找 project root、探测 Project Context，
   // 而 child 的 context builder 不使用这些结果，每次启动都白读一次磁盘。
-  const contextSourcePort = this.config.subagentContext ? undefined : this.contextSourcePort;
+  const contextSourcePort = runtime.config.subagentContext ? undefined : runtime.contextSourcePort;
   const snapshot = contextSourcePort
-    ? await contextSourcePort.resolveContextSources(
-        {
-          workingDirectory: this.workingDirectory,
-          currentDate: this.config.currentDate,
-          effectiveShellDisplayName: shellDisplayName,
-          envInfo: this.config.envInfo,
-          userInstructions: this.config.userInstructions
-            ? {
-                ...this.config.userInstructions,
-                workingDirectory:
-                  this.config.userInstructions.workingDirectory ?? this.workingDirectory,
-              }
-            : undefined,
-          projectContext: this.config.projectContext,
-          trace: traceContext,
-        },
-        { signal: undefined },
-      )
-    : this.createConfigOnlyContextSnapshot(this.workingDirectory);
+    ? await resolveInitialContextSources(runtime, contextSourcePort, {
+        workingDirectory: runtime.workingDirectory,
+        currentDate: runtime.config.currentDate,
+        effectiveShellDisplayName: shellDisplayName,
+        envInfo: runtime.config.envInfo,
+        userInstructions: runtime.config.userInstructions
+          ? {
+              ...runtime.config.userInstructions,
+              workingDirectory:
+                runtime.config.userInstructions.workingDirectory ?? runtime.workingDirectory,
+            }
+          : undefined,
+        projectContext: runtime.config.projectContext,
+        trace: traceContext,
+      })
+    : runtime.createConfigOnlyContextSnapshot(runtime.workingDirectory);
 
-  this.workingDirectory = snapshot.workingDirectory;
+  runtime.workingDirectory = snapshot.workingDirectory;
   // Bash cd 之后 workingDirectory 会变化，但 workspaceRoot 仍表示会话初始工作区边界。
-  this.workspaceRoot = snapshot.workingDirectory;
-  this.contextSourceSnapshot = snapshot;
-  this.sessionStartGitPrefetch = true;
-  this.startMcpStartup(traceContext);
-  this.skillLoadOutcome = await this.discoverSkillsForContext(traceContext);
-  this.memoryRoot = await this.loadProjectMemoryRoot(traceContext);
+  runtime.workspaceRoot = snapshot.workingDirectory;
+  runtime.contextSourceSnapshot = snapshot;
+  runtime.sessionStartGitPrefetch = true;
+  runtime.startMcpStartup(traceContext);
+  runtime.skillLoadOutcome = await runtime.discoverSkillsForContext(traceContext);
+  runtime.memoryRoot = await runtime.loadProjectMemoryRoot(traceContext);
   const memoryIndex = await loadProjectMemoryIndex(
-    this,
-    this.memoryRoot,
+    runtime,
+    runtime.memoryRoot,
     ACTIVE_PROJECT_MEMORY_RETRIEVAL_BRANCH,
   );
-  this.memoryIndexContent = memoryIndex.index?.content;
+  runtime.memoryIndexContent = memoryIndex.index?.content;
   // 读不出来的文件不算删除：这一轮的比较不把它们列进 removed，模型保留已宣告的副本。
-  this.unreadableInstructionPaths = new Set(
-    unreadableInstructionPaths(this, snapshot, memoryIndex, traceContext),
+  runtime.unreadableInstructionPaths = new Set(
+    unreadableInstructionPaths(runtime, snapshot, memoryIndex, traceContext),
   );
-  await ensureGenUiOutputDirectory(this);
-  this.contextBuilder = this.createContextBuilderFromSnapshot(snapshot, this.memoryRoot, {
-    memoryIndexContent: this.memoryIndexContent,
+  await ensureGenUiOutputDirectory(runtime);
+  runtime.contextBuilder = runtime.createContextBuilderFromSnapshot(snapshot, runtime.memoryRoot, {
+    memoryIndexContent: runtime.memoryIndexContent,
     model,
   });
   // Bug 根因：模型创建失败轮会在 Context 首次可初始化前接纳并持久化用户输入。
   // init 会替换全部内存历史，因此先保留这些权威运行条目，再接到新建的 Context 前缀之后。
-  const preContextEntries = [...this.messageHistory.borrowReadOnlyRuntimeEntries()];
-  this.initializeMessageHistoryFromContext(this.contextBuilder, traceContext);
-  this.messageHistory.addEntries(preContextEntries);
-  this.contextInitialized = true;
+  const preContextEntries = [...runtime.messageHistory.borrowReadOnlyRuntimeEntries()];
+  runtime.initializeMessageHistoryFromContext(runtime.contextBuilder, traceContext);
+  runtime.messageHistory.addEntries(preContextEntries);
+  runtime.contextInitialized = true;
 }
 
 /**
@@ -432,10 +624,28 @@ export async function discoverSkillsForContext(
   }
 
   try {
-    const outcome = await this.skillPort.discoverSkills({
-      workingDirectory: this.workingDirectory,
-      trace: traceContext,
-    });
+    const parentSessionId = this.config.parentSessionId;
+    const outcome =
+      isWorkflowChildTask(this.config.taskType) &&
+      parentSessionId &&
+      !isAlreadyCachedWorkflowPort(this.skillPort)
+        ? cloneSkillLoadOutcome(
+            await resolveWithSingleFlightTtl(
+              workflowSkillCacheByPort,
+              this.skillPort,
+              `${parentSessionId}\0${resolve(this.workingDirectory)}`,
+              () => this.now().getTime(),
+              () =>
+                this.skillPort!.discoverSkills({
+                  workingDirectory: this.workingDirectory,
+                  trace: traceContext,
+                }),
+            ),
+          )
+        : await this.skillPort.discoverSkills({
+            workingDirectory: this.workingDirectory,
+            trace: traceContext,
+          });
     this.logger?.debug("Skills discovered", {
       ...traceContextToLogContext(traceContext),
       diagnosticCount: outcome.diagnostics.length,

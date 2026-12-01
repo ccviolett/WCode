@@ -10661,10 +10661,10 @@ describe("ProductProjection workflowRuns（dwf 进度投影）", () => {
     });
   });
 
-  it("run 被条数界淘汰时发 workflowRun.removed（只有生产者淘汰，而且必须说出来）", () => {
+  it("活跃 run 超出 maxActiveRuns 条数界淘汰时发 workflowRun.removed（只有生产者淘汰，而且必须说出来）", () => {
     const log = new EventLog();
     log.push(SessionEventType.SessionCreated, { mode: "default", contextWindow: 200_000 });
-    for (let index = 0; index <= WORKFLOW_RUNS_LIMITS.maxRuns; index += 1) {
+    for (let index = 0; index <= WORKFLOW_RUNS_LIMITS.maxActiveRuns; index += 1) {
       log.push(SessionEventType.DynamicWorkflowRunProgress, {
         runId: `dwfrun-${index}`,
         sequence: 0,
@@ -10673,38 +10673,69 @@ describe("ProductProjection workflowRuns（dwf 进度投影）", () => {
       });
     }
     const { deltasPerEvent } = runAll(log.events);
-    // 第 9 条 run 出生的那一条事件同时淘汰了第 1 条：淘汰先发，出生随后。
+    // 第 maxActiveRuns + 1 条活跃 run 出生的那一条事件同时淘汰了第 1 条：淘汰先发，出生随后。
     const evicting = deltasPerEvent.at(-1)!;
     expect(evicting.map((delta) => delta.op)).toEqual([
       "workflowRun.removed",
       "workflowRun.updated",
     ]);
     expect((evicting[0] as { runId: string }).runId).toBe("dwfrun-0");
-    expect((evicting[1] as { runId: string }).runId).toBe(`dwfrun-${WORKFLOW_RUNS_LIMITS.maxRuns}`);
+    expect((evicting[1] as { runId: string }).runId).toBe(
+      `dwfrun-${WORKFLOW_RUNS_LIMITS.maxActiveRuns}`,
+    );
   });
 
-  it("runs ≤ 8 且按最旧淘汰", () => {
-    const log = new EventLog();
-    log.push(SessionEventType.SessionCreated, { mode: "default", contextWindow: 200_000 });
-    for (let index = 0; index < WORKFLOW_RUNS_LIMITS.maxRuns + 3; index += 1) {
-      log.push(SessionEventType.DynamicWorkflowRunProgress, {
+  it("状态感知淘汰：活跃 run 永不被终态 run 挤掉，终态按 maxTerminalRuns 最旧淘汰，活跃按 maxActiveRuns 最旧淘汰", () => {
+    // 场景 1：1 条长活跃 run + (maxTerminalRuns + 2) 条短终态 run → 活跃 run 完整保留，终态仅留最新 8 条。
+    const mixed = new EventLog();
+    mixed.push(SessionEventType.SessionCreated, { mode: "default", contextWindow: 200_000 });
+    mixed.push(SessionEventType.DynamicWorkflowRunProgress, {
+      runId: "dwfrun-long",
+      sequence: 0,
+      eventType: "run-started",
+      payload: { runId: "dwfrun-long", caps: { maxConcurrency: 1 } },
+    });
+    const terminalTotal = WORKFLOW_RUNS_LIMITS.maxTerminalRuns + 2;
+    for (let index = 0; index < terminalTotal; index += 1) {
+      const runId = `dwfrun-short-${index}`;
+      mixed.push(SessionEventType.DynamicWorkflowRunProgress, {
+        runId,
+        sequence: 0,
+        eventType: "run-started",
+        payload: { runId, caps: { maxConcurrency: 1 } },
+      });
+      mixed.push(SessionEventType.DynamicWorkflowRunProgress, {
+        runId,
+        sequence: 1,
+        eventType: "run-settled",
+        payload: { runId, status: "completed" },
+      });
+    }
+    const mixedRuns = runAll(mixed.events).projection.getSnapshot().workflowRuns?.runs ?? [];
+    expect(mixedRuns.map((run) => run.runId)).toEqual([
+      "dwfrun-long",
+      ...Array.from(
+        { length: WORKFLOW_RUNS_LIMITS.maxTerminalRuns },
+        (_, offset) => `dwfrun-short-${offset + 2}`,
+      ),
+    ]);
+    expect(mixedRuns[0]?.status).toBe("running");
+
+    // 场景 2：纯活跃 run 超过 maxActiveRuns 时按最旧 FIFO 淘汰。
+    const activeOnly = new EventLog();
+    activeOnly.push(SessionEventType.SessionCreated, { mode: "default", contextWindow: 200_000 });
+    for (let index = 0; index < WORKFLOW_RUNS_LIMITS.maxActiveRuns + 3; index += 1) {
+      activeOnly.push(SessionEventType.DynamicWorkflowRunProgress, {
         runId: `dwfrun-${index}`,
         sequence: 0,
         eventType: "run-started",
         payload: { runId: `dwfrun-${index}`, caps: { maxConcurrency: 1 } },
       });
     }
-    const runs = runAll(log.events).projection.getSnapshot().workflowRuns?.runs ?? [];
-    expect(runs.map((run) => run.runId)).toEqual([
-      "dwfrun-3",
-      "dwfrun-4",
-      "dwfrun-5",
-      "dwfrun-6",
-      "dwfrun-7",
-      "dwfrun-8",
-      "dwfrun-9",
-      "dwfrun-10",
-    ]);
+    const activeRuns = runAll(activeOnly.events).projection.getSnapshot().workflowRuns?.runs ?? [];
+    expect(activeRuns).toHaveLength(WORKFLOW_RUNS_LIMITS.maxActiveRuns);
+    expect(activeRuns[0]?.runId).toBe("dwfrun-3");
+    expect(activeRuns.at(-1)?.runId).toBe(`dwfrun-${WORKFLOW_RUNS_LIMITS.maxActiveRuns + 2}`);
   });
 
   it("log 与 usage 事件不进图：它们没有 site id，只进事件日志", () => {

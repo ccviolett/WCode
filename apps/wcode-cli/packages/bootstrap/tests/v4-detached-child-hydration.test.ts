@@ -289,7 +289,16 @@ describe("v4 detached live child 的首次订阅 hydration", () => {
     context.v4Gateway = gateway;
 
     await ingestLiveTurn(gateway, eventStore, CHILD_SESSION_ID, "live");
+    // AC-013：未订阅前不得为 detached child 预建 publisher。
+    expect(gateway.collectMemoryDiagnostics()).toMatchObject({
+      publishers: 0,
+      detachedLive: 1,
+    });
     const texts = await snapshotRowTexts(gateway, CHILD_SESSION_ID);
+    expect(gateway.collectMemoryDiagnostics()).toMatchObject({
+      publishers: 1,
+      detachedLive: 1,
+    });
 
     // 修复前这里只有 live 两行：播种前缀从不进入投影。
     expect(texts).toContain("actor 播种提问");
@@ -316,7 +325,16 @@ describe("v4 detached live child 的首次订阅 hydration", () => {
     context.v4Gateway = gateway;
 
     await ingestLiveTurn(gateway, eventStore, CHILD_SESSION_ID, "live");
+    // AC-013：未订阅前不得为 detached child 预建 publisher。
+    expect(gateway.collectMemoryDiagnostics()).toMatchObject({
+      publishers: 0,
+      detachedLive: 1,
+    });
     const texts = await snapshotRowTexts(gateway, CHILD_SESSION_ID);
+    expect(gateway.collectMemoryDiagnostics()).toMatchObject({
+      publishers: 1,
+      detachedLive: 1,
+    });
 
     expect(texts).toEqual(["live 提问", "live 增量"]);
   });

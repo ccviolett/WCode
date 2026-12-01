@@ -1,6 +1,7 @@
-import type {
-  V4ConversationWorkflowRunSummary,
-  WorkflowRunState,
+import {
+  WORKFLOW_RUNS_LIMITS,
+  type V4ConversationWorkflowRunSummary,
+  type WorkflowRunState,
 } from "@wcode/shared/wcode-protocol-v4";
 
 /**
@@ -12,14 +13,13 @@ import type {
  */
 
 /**
- * 一次目录取数的条数。
+ * 一次目录取数的条数（Spec 001 AC-009）。
  *
  * **两个调用方必须用同一个值**：目录页与任务列表的计数各自持有一个 hook 实例，深度不同就等于
- * 口径不同（CLI 侧的缺省是 16、上限 64，见 `dynamic-workflow-run-service.ts` 的
- * `DEFAULT_LIST_RUNS_LIMIT`）。取上限而不取缺省：这一页就是用户能看到的全部历史，
- * 而 64 行 journal 摘要是有界的廉价读。
+ * 口径不同。对齐 `WORKFLOW_RUNS_LIMITS`（`maxActiveRuns = 128` + `maxTerminalRuns = 8` = `136`，
+ * CLI 上限 `MAX_LIST_RUNS_LIMIT = 256`），确保百并发场景下目录页能完整覆盖所有活跃 run 与近期终态。
  */
-export const WORKFLOW_RUN_DIRECTORY_LIMIT = 64;
+export const WORKFLOW_RUN_DIRECTORY_LIMIT = WORKFLOW_RUNS_LIMITS.maxRuns;
 
 /**
  * 目录里的一行。就是发现查询的摘要，只把 `toolCallId` 收紧成必有——**剔除发生在建表时**，

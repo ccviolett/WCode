@@ -7215,6 +7215,12 @@ const zhCN: Record<string, string> = {
   "chat.toolCall.workflow.run.actor.notStarted.title": "尚未启动",
   "chat.toolCall.workflow.run.actor.notStarted.body":
     "这个子代理还没有被问过任何问题。它的首个步骤一派发，会话记录就会出现在这里。",
+  // Spec 001 UX-002：区分「等待槽位/退避」与从未被调度的「待开始 / 尚未启动」。
+  "chat.toolCall.workflow.run.actor.queued.title": "等待槽位",
+  "chat.toolCall.workflow.run.actor.queued.body":
+    "这个子代理已入队，正在等待可用并发槽位。首个步骤开始派发后，会话记录会自动出现在这里。",
+  "chat.toolCall.workflow.run.waiting.slot": "等待槽位",
+  "chat.toolCall.workflow.run.waiting.backoff": "限流退避等待",
   // 逐条引擎事件的标签（`workflowRunEventLines` 的词汇表）。run 侧板的事件日志区已撤走，
   // 分区自己的表头与空/错文案随之删除；这一族**保留**——它是
   // journal 事件的展示规则，回放导出桶（replay.ts）仍在静态数据上用它。

@@ -514,3 +514,92 @@ if (isProcessEntry) {
 }
 `;
 }
+
+let cachedWorkerEntrySource: string | undefined;
+
+/**
+ * 渲染每 run 独占 `worker_thread` 沙箱的评估源码（供 `new Worker(source, { eval: true, workerData })`）。
+ *
+ * 与 {@link renderChildEntry} 共用同一份自包含 {@link childMain} 实现：
+ *   - `payload` 与 `streamsBootstrap` 经 `workerData` 内存直传，不再向 `<cwd>/.wcode/workflow-runs/` 写 `.mjs`；
+ *   - 以 `eval: true` 缺省 CJS 形式运行，在开发态 ESM、esbuild 打包/压缩后的 `wcode.cjs`（`minify + keepNames`）
+ *     以及 SEA 单文件二进制下均无需解析外部 worker 文件路径；
+ *   - 通过 `parentPort` 适配 `childMain` 的 `createInterface` / `stdout` 契约，完整保留零原型 realm 边界、
+ *     `Date.now` / `Math.random` / `import()` 禁令、`CELL_STREAMS_BOOTSTRAP` 与 `__checkStalled` 停滞检测。
+ */
+export function renderWorkerEntry(): string {
+  if (cachedWorkerEntrySource !== undefined) return cachedWorkerEntrySource;
+  cachedWorkerEntrySource = `"use strict";
+const vm = require("node:vm");
+const { parentPort, workerData } = require("node:worker_threads");
+
+if (parentPort === null) {
+  throw new Error("workflow sandbox worker started without parentPort");
+}
+
+const main = ${childMain.toString()};
+
+// 将同一同步执行片内连续发出的多条消息（如 Promise.all 并发的多个 create-actor + ask）
+// 在微任务边界合并为单次 postMessage：既显著降低百并发 fan-out 的 IPC 次数，又保持与
+// 子进程管道分块一致的「同拍出站批量同步准入」时序语义。
+let outChunks = [];
+let flushScheduled = false;
+const flushOut = () => {
+  flushScheduled = false;
+  if (outChunks.length === 0) return;
+  const batch = outChunks.length === 1 ? outChunks[0] : outChunks.join("");
+  outChunks = [];
+  parentPort.postMessage(batch);
+};
+
+const createPortReader = () => {
+  const listeners = new Set();
+  const onMessage = (message) => {
+    const line = typeof message === "string" ? message : JSON.stringify(message);
+    for (const listener of listeners) listener(line);
+  };
+  parentPort.on("message", onMessage);
+  return {
+    on: (event, listener) => {
+      if (event === "line") listeners.add(listener);
+    },
+    close: () => {
+      flushOut();
+      listeners.clear();
+      parentPort.off("message", onMessage);
+      // 不立即 close() 端口，只 unref 允许出站 complete 消息排空后线程自然退出，
+      // 避免与主线程接收最后一帧竞态。
+      parentPort.unref();
+    },
+  };
+};
+
+void main({
+  vm,
+  createInterface: createPortReader,
+  stdin: undefined,
+  stdout: {
+    write: (chunk) => {
+      if (typeof chunk !== "string") return;
+      outChunks.push(chunk);
+      if (!flushScheduled) {
+        flushScheduled = true;
+        queueMicrotask(flushOut);
+      }
+    },
+  },
+  payload: workerData.payload,
+  streamsBootstrap: workerData.streamsBootstrap,
+}).then(
+  () => {
+    flushOut();
+    parentPort.unref();
+  },
+  (error) => {
+    flushOut();
+    throw error;
+  },
+);
+`;
+  return cachedWorkerEntrySource;
+}

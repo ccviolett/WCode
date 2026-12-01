@@ -59,11 +59,14 @@ async function tempRoot(prefix: string): Promise<string> {
 async function runOnce(extra: Partial<Parameters<typeof runWorkflowScript>[0]> = {}) {
   const cwd = await tempRoot("dwf-spawn-args-cwd-");
   const journal = new InMemoryJournalStore();
-  const driver = new AutoDriver(journal, { asks: { "ask#1": () => ({ type: "text", finalText: "hi" }) } });
+  const driver = new AutoDriver(journal, {
+    asks: { "ask#1": () => ({ type: "text", finalText: "hi" }) },
+  });
   const settlement = await runWorkflowScript({
     scriptText: SCRIPT,
     runId: "run",
     cwd,
+    sandboxMode: "process",
     caps: { maxConcurrency: 16 },
     askSpecs: askSpecsFor(SCRIPT),
     validate: () => [],
@@ -126,8 +129,13 @@ describe("sandbox child spawn strategy", () => {
     const args = spawnCalls[0]!.args;
 
     // 命令行上只有旗标与路径——payload 与子进程源码都不在这里（Windows 32,767 字符上限）。
-    expect(args).toEqual(["--max-old-space-size=256", join(cwd, ".wcode", "workflow-runs", "run.mjs")]);
-    await expect(readEntryPayload(args[1]!)).resolves.toMatchObject({ lowered: expect.any(String) });
+    expect(args).toEqual([
+      "--max-old-space-size=256",
+      join(cwd, ".wcode", "workflow-runs", "run.mjs"),
+    ]);
+    await expect(readEntryPayload(args[1]!)).resolves.toMatchObject({
+      lowered: expect.any(String),
+    });
     expect(spawnCalls[0]!.options.env).toMatchObject({ ELECTRON_RUN_AS_NODE: "1" });
     expect(spawnCalls[0]!.options.cwd).toBe(cwd);
   });

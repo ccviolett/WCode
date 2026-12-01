@@ -119,9 +119,19 @@ function useRowWidths(key: string): {
       return same ? previous : next;
     });
   }, []);
-  useLayoutEffect(measure);
+  // Spec 001 AC-008：原无依赖 `useLayoutEffect(measure)` 在每次重渲染时无条件触发 `offsetWidth` 强制回流，
+  // 且 `fills` 为空时仍创建空闲 `ResizeObserver`。改为仅随补全头集合变化测量，无补全时完全跳过 RO。
+  useLayoutEffect(() => {
+    if (key.length === 0) {
+      setWidths((previous) => (Object.keys(previous).length === 0 ? previous : {}));
+      return;
+    }
+    measure();
+  }, [key, measure]);
   useEffect(() => {
-    if (typeof ResizeObserver === "undefined") return undefined;
+    if (key.length === 0 || typeof ResizeObserver === "undefined" || rows.current.size === 0) {
+      return undefined;
+    }
     const observer = new ResizeObserver(measure);
     for (const element of rows.current.values()) observer.observe(element);
     return () => observer.disconnect();
@@ -180,7 +190,11 @@ export function WorkflowTimelineFills({
     else row.push(fill);
   }
   const rowLeft = (from: number): number => stationX(from, inset) + MARK_X - 6;
-  const { refFor, widths } = useRowWidths([...headRows.keys()].join(","));
+  const rowWidthsKey =
+    fills.length === 0
+      ? ""
+      : fills.map((fill) => `${fill.from}:${fill.holeId}:${fill.name}`).join("\u0000");
+  const { refFor, widths } = useRowWidths(rowWidthsKey);
   if (frames.length === 0 && fills.length === 0) return null;
   const gaps = legendGaps(
     [...headRows.keys()].map((from) => ({ left: rowLeft(from), width: widths[from] ?? 0 })),

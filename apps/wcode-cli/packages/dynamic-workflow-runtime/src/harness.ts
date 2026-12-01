@@ -30,6 +30,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface, type Interface } from "node:readline";
+import { Worker } from "node:worker_threads";
 import {
   lowerWorkflowScript,
   WorkflowEngine,
@@ -44,8 +45,26 @@ import {
   type WorkflowReportSink,
 } from "@wcode/dynamic-workflow";
 import { type ChildMessage, type ChildPayload, type ResponseMessage } from "./protocol.js";
-import { renderChildEntry } from "./child-source.js";
+import { CELL_STREAMS_BOOTSTRAP } from "./child-cell-streams.js";
+import { renderChildEntry, renderWorkerEntry } from "./child-source.js";
 import { writeChildEntryFile, type HarnessWarning } from "./child-entry-file.js";
+
+/** 沙箱隔离执行模式：默认每 run 独占 `worker_thread`，可选降级回独立 OS `process`。 */
+export type WorkflowSandboxMode = "worker_thread" | "process";
+
+/** 强制切换 DWF 沙箱执行模式的环境变量名（设为 `"process"` 时回退 OS 子进程路径）。 */
+export const SANDBOX_MODE_ENV_VAR = "WCODE_DWF_SANDBOX_MODE";
+
+/** 解析当前应采用的沙箱模式：显式入参优先，其次环境变量 `WCODE_DWF_SANDBOX_MODE=process`，缺省 `worker_thread`。 */
+export function resolveWorkflowSandboxMode(
+  explicit?: WorkflowSandboxMode,
+  env: NodeJS.ProcessEnv = process.env,
+): WorkflowSandboxMode {
+  if (explicit !== undefined) return explicit;
+  return env[SANDBOX_MODE_ENV_VAR]?.trim().toLowerCase() === "process"
+    ? "process"
+    : "worker_thread";
+}
 
 /** driver 工厂：harness 先建 sink（引擎的向上回报面），交给工厂造 driver，再以该 driver 建引擎。 */
 export type DriverFactory = (sink: WorkflowReportSink) => WorkflowDriver;
@@ -122,8 +141,13 @@ export interface RunWorkflowOptions {
   /** 子进程堆上限（MB），映射为 `--max-old-space-size`。缺省 256。 */
   maxOldSpaceSizeMb?: number;
   /**
-   * 子进程 spawn 策略的替代形态：给出时 spawn `process.execPath [...argsPrefix, <entry path>]`，
-   * **不带任何 Node CLI 旗标**。
+   * 沙箱执行模式：缺省走每 run 独占 `worker_thread`（内存直传，不落盘 `.mjs`）；
+   * 设为 `"process"` 或配置 `WCODE_DWF_SANDBOX_MODE=process` 时回退 OS 子进程路径。
+   */
+  sandboxMode?: WorkflowSandboxMode;
+  /**
+   * 子进程 spawn 策略的替代形态（仅 `sandboxMode === "process"` 路径生效）：给出时 spawn
+   * `process.execPath [...argsPrefix, <entry path>]`，**不带任何 Node CLI 旗标**。
    *
    * 存在理由：SEA 单文件二进制不解释 Node CLI 旗标，缺省路径的 `--max-old-space-size` 会作为
    * 普通 token 落进 CLI 的严格 parseArgs 而必然报错退出（每个 workflow run 在 SEA 下都失败）。SEA 下
@@ -255,6 +279,12 @@ export async function runWorkflowScript(options: RunWorkflowOptions): Promise<Ru
   // spawn 失败路径也经引擎结算，句柄在那之后照样安全（命令自己的 settled 判定负责收口）。
   options.control?.bind(engine);
 
+  // 外部信号在启动沙箱前就已中止：直接走引擎取消结算，不再白起一个必定被强杀的 Worker/子进程。
+  if (options.signal?.aborted) {
+    abortEngine(engine, runId, options.signal.reason);
+    return engine.settled;
+  }
+
   const maxOldSpaceSizeMb = options.maxOldSpaceSizeMb ?? DEFAULT_MAX_OLD_SPACE_MB;
   const cwd = options.cwd ?? process.cwd();
   const payload: ChildPayload = {
@@ -267,11 +297,80 @@ export async function runWorkflowScript(options: RunWorkflowOptions): Promise<Ru
       id: runId,
       ...(options.resumedFrom === undefined ? {} : { resumedFrom: options.resumedFrom }),
     },
-    // 堆上限随 payload 进入口文件，只为 argsPrefix 路径服务：那条路上没有 Node 旗标可传，
-    // 入口文件只能自己 best-effort 设。缺省路径由真旗标生效，入口文件看到旗标就跳过。
+    // 堆上限随 payload 传递：worker_thread 路径映射到 resourceLimits.maxOldGenerationSizeMb，
+    // process 路径映射到 --max-old-space-size（或 argsPrefix 下由入口文件 best-effort 施加）。
     maxOldSpaceSizeMb,
   };
 
+  const sandboxMode = resolveWorkflowSandboxMode(options.sandboxMode);
+  if (sandboxMode === "process") {
+    return launchProcessSandbox({ cwd, engine, maxOldSpaceSizeMb, options, payload, runId });
+  }
+  return launchWorkerSandbox({ engine, maxOldSpaceSizeMb, options, payload, runId });
+}
+
+interface WorkerSandboxLaunchInput {
+  engine: WorkflowEngine;
+  maxOldSpaceSizeMb: number;
+  options: RunWorkflowOptions;
+  payload: ChildPayload;
+  runId: string;
+}
+
+/**
+ * 默认沙箱路径：每 run 独占 1 个带 `maxOldGenerationSizeMb` 上限的 `worker_thread`（绝不跨 run
+ * 复用同一 vm Worker），通过 `workerData` 内存直传 lowered 脚本与参数，零 `.mjs` 磁盘写入。
+ */
+function launchWorkerSandbox(input: WorkerSandboxLaunchInput): Promise<RunSettlement> {
+  const { engine, maxOldSpaceSizeMb, options, payload, runId } = input;
+  let worker: Worker;
+  try {
+    worker = new Worker(renderWorkerEntry(), {
+      eval: true,
+      execArgv: [],
+      workerData: {
+        payload,
+        streamsBootstrap: CELL_STREAMS_BOOTSTRAP,
+      },
+      resourceLimits: {
+        maxOldGenerationSizeMb: maxOldSpaceSizeMb,
+      },
+      // 隔离沙箱线程标准输出，防止意外输出污染宿主 CLI 的 stdio NDJSON 协议流。
+      stdout: true,
+      stderr: true,
+    });
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    engine.stop(
+      "interrupted",
+      new WorkflowError("Interrupted", `Could not start the workflow sandbox worker: ${message}`, {
+        cause,
+      }),
+    );
+    return engine.settled;
+  }
+
+  return bridgeWorker({
+    worker,
+    engine,
+    runId,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+  });
+}
+
+interface ProcessSandboxLaunchInput {
+  cwd: string;
+  engine: WorkflowEngine;
+  maxOldSpaceSizeMb: number;
+  options: RunWorkflowOptions;
+  payload: ChildPayload;
+  runId: string;
+}
+
+/** 降级路径（`WCODE_DWF_SANDBOX_MODE=process`）：落盘入口文件并 spawn 独立 OS 子进程。 */
+function launchProcessSandbox(input: ProcessSandboxLaunchInput): Promise<RunSettlement> {
+  const { cwd, engine, maxOldSpaceSizeMb, options, payload, runId } = input;
   // payload 不过命令行：Windows 的命令行上限 32,767 字符，整份 lowered 脚本放上去一过约 18 KB
   // 就 `spawn ENAMETOOLONG`。写成入口文件，
   // argv 只剩一条路径，长度与脚本大小无关。
@@ -315,7 +414,13 @@ export async function runWorkflowScript(options: RunWorkflowOptions): Promise<Ru
     return engine.settled;
   }
 
-  return bridge({ child, engine, runId, signal: options.signal, timeoutMs: options.timeoutMs });
+  return bridgeProcess({
+    child,
+    engine,
+    runId,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+  });
 }
 
 /** 解析 lowered 体：优先 `lowered`，否则 lower `scriptText`（脏脚本抛错，不启动子进程）。 */
@@ -334,8 +439,7 @@ function resolveLowered(options: RunWorkflowOptions): string {
   return result.lowered.code;
 }
 
-interface BridgeDeps {
-  child: ChildProcess;
+interface BridgeBaseDeps {
   engine: WorkflowEngine;
   /** 只用于 abort 归一里的错误文本（"interrupted" 那一支要指名是哪个 run 被关掉的）。 */
   runId: string;
@@ -343,75 +447,54 @@ interface BridgeDeps {
   timeoutMs?: number;
 }
 
-/**
- * NDJSON 桥接 + 生命周期收敛。single-writer finalize：无论从引擎结算、子进程退出、超时还是
- * abort 触达，第一个到达者胜出，随后 kill 子进程并兑现结果。
- */
-function bridge(deps: BridgeDeps): Promise<RunSettlement> {
-  const { child, engine, runId, signal, timeoutMs } = deps;
+interface BridgeLifecycle {
+  actorMap: Map<string, ActorId>;
+  failRun: (error: WorkflowError) => void;
+  interruptRun: (message: string, cause?: unknown) => void;
+  isFinalized: () => boolean;
+  settled: Promise<RunSettlement>;
+}
 
-  // local#N（child-local 句柄）→ engine ActorId 的映射；stdio FIFO + 同步 create-actor 处理保证
+/**
+ * 统一的桥接生命周期收敛（worker_thread 与 process 两条路径共用）：
+ * 无论从引擎结算、沙箱异常退出、墙钟超时还是 abort 触达，第一个到达者胜出，随后执行
+ * 传输层 cleanup（`worker.terminate()` 或 `child.kill()`）并兑现 RunSettlement。
+ */
+function createBridgeLifecycle(deps: BridgeBaseDeps & { cleanup: () => void }): BridgeLifecycle {
+  const { engine, runId, signal, timeoutMs, cleanup } = deps;
+  // local#N（child-local 句柄）→ engine ActorId 的映射；FIFO + 同步 create-actor 处理保证
   // 任何引用某句柄的 ask 到达前，该映射已就绪。
   const actorMap = new Map<string, ActorId>();
-  let stderr = "";
   let finalized = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let reader: Interface | undefined;
 
-  return new Promise<RunSettlement>((resolve) => {
+  const failRun = (error: WorkflowError): void => {
+    if (finalized) return;
+    engine.fail(error);
+  };
+
+  const interruptRun = (message: string, cause?: unknown): void => {
+    if (finalized) return;
+    engine.stop(
+      "interrupted",
+      new WorkflowError("Interrupted", message, cause === undefined ? undefined : { cause }),
+    );
+  };
+
+  function onAbort(): void {
+    if (finalized) return;
+    abortEngine(engine, runId, signal?.reason);
+  }
+
+  const settled = new Promise<RunSettlement>((resolve) => {
     const finalize = (settlement: RunSettlement): void => {
       if (finalized) return;
       finalized = true;
       if (timer !== undefined) clearTimeout(timer);
       if (signal !== undefined) signal.removeEventListener("abort", onAbort);
-      reader?.close();
-      if (child.exitCode === null && child.signalCode === null) child.kill();
+      cleanup();
       resolve(settlement);
     };
-
-    // 终结失败（脚本抛错 / 子进程崩溃 / 超时 / 协议损坏）都是 run 失败：交给引擎的公有 fail()，
-    // 由它 first-wins 结算、driver 侧取消在飞 ask、journal 记 failed + failure_json——run 的裁决
-    // 归引擎所有，journal 与调用方看到的结果不分叉。子进程清理由 finalize（经 engine.settled）负责。
-    const failRun = (error: WorkflowError): void => {
-      if (finalized) return;
-      engine.fail(error);
-    };
-    // 宿主侧故障（沙箱崩溃 / 超时 / 协议损坏）：stopped(interrupted)，可 resume。
-    const interruptRun = (message: string, cause?: unknown): void => {
-      if (finalized) return;
-      engine.stop(
-        "interrupted",
-        new WorkflowError("Interrupted", message, cause === undefined ? undefined : { cause }),
-      );
-    };
-
-    // abort 是唯一的"真取消"：走 engine.stop(initiator)，结算 stopped。initiator 经
-    // `AbortController.abort(reason)` 过来：字面 "model"、amend 路径的
-    // `{ superseded: newRunId }`（后继 id 随原因同一笔落库）、字面 "interrupted"（宿主 App
-    // 关闭，见下），其余一律 "user"。
-    function onAbort(): void {
-      if (finalized) return;
-      const reason: unknown = signal?.reason;
-      const supersededBy = readSupersededBy(reason);
-      if (supersededBy !== undefined) {
-        engine.stop("superseded", undefined, supersededBy);
-        return;
-      }
-      // 宿主主动停下自己拥有的 run（run service 的 close()）。它不是用户取消：带 Interrupted 失败编码落库，与超时 /
-      // 沙箱崩溃同一族——stopped(interrupted) 可 resume，而 stopped(user) 在 UI 上读作
-      // 「用户按了停止」。错误文本指名 run 与成因，下一次激活时详情页据它解释这一行。
-      if (reason === "interrupted") {
-        engine.stop(
-          "interrupted",
-          new WorkflowError(
-            "Interrupted",
-            `dynamic workflow run ${runId} was interrupted: the owning session closed before the run settled`,
-          ),
-        );
-        return;
-      }
-      engine.stop(reason === "model" ? "model" : "user");
-    }
 
     // 一切结算（complete / fail / stop / 引擎内部 cap 失败）都经 engine.settled 冒出到 finalize。
     void engine.settled.then(finalize);
@@ -426,66 +509,212 @@ function bridge(deps: BridgeDeps): Promise<RunSettlement> {
 
     if (timeoutMs !== undefined) {
       timer = setTimeout(() => {
-        interruptRun(
-          `The workflow sandbox process exceeded its wall-clock timeout of ${timeoutMs}ms`,
-        );
+        interruptRun(`The workflow sandbox exceeded its wall-clock timeout of ${timeoutMs}ms`);
       }, timeoutMs);
       timer.unref?.();
     }
+  });
 
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr = trimTail(stderr + chunk.toString("utf8"), STDERR_LIMIT);
-    });
-    // 子进程退出后仍可能有 response 待写：给 stdin 挂 error 监听，避免 EPIPE 冒成未捕获异常。
-    child.stdin?.on("error", () => undefined);
+  return {
+    actorMap,
+    failRun,
+    interruptRun,
+    isFinalized: () => finalized,
+    settled,
+  };
+}
 
-    reader = createInterface({ input: child.stdout! });
-    reader.on("line", (line) => {
-      if (line.trim().length === 0) return;
+/** 将外部 AbortSignal 原因归一到引擎 stop 语义（user / model / superseded / interrupted）。 */
+function abortEngine(engine: WorkflowEngine, runId: string, reason: unknown): void {
+  const supersededBy = readSupersededBy(reason);
+  if (supersededBy !== undefined) {
+    engine.stop("superseded", undefined, supersededBy);
+    return;
+  }
+  if (reason === "interrupted") {
+    engine.stop(
+      "interrupted",
+      new WorkflowError(
+        "Interrupted",
+        `dynamic workflow run ${runId} was interrupted: the owning session closed before the run settled`,
+      ),
+    );
+    return;
+  }
+  engine.stop(reason === "model" ? "model" : "user");
+}
+
+interface WorkerBridgeDeps extends BridgeBaseDeps {
+  worker: Worker;
+}
+
+/** MessagePort 桥接：每 run 独占 `worker_thread`，结算/取消/超时后立即 `worker.terminate()`。 */
+function bridgeWorker(deps: WorkerBridgeDeps): Promise<RunSettlement> {
+  const { worker, engine } = deps;
+  let stderr = "";
+
+  const session = createBridgeLifecycle({
+    ...deps,
+    cleanup: () => {
+      void worker.terminate().catch(() => undefined);
+    },
+  });
+
+  const sendResponse = (response: ResponseMessage): void => {
+    if (session.isFinalized()) return;
+    try {
+      worker.postMessage(JSON.stringify(response));
+    } catch {
+      // Worker 可能已退出或正在 terminate；吞掉通道关闭竞态（run 已在结算）。
+    }
+  };
+
+  worker.stdout?.resume();
+  worker.stderr?.on("data", (chunk: Buffer) => {
+    stderr = trimTail(stderr + chunk.toString("utf8"), STDERR_LIMIT);
+  });
+
+  worker.on("message", (raw: unknown) => {
+    if (session.isFinalized()) return;
+    if (typeof raw !== "string") {
+      session.interruptRun(
+        `The workflow sandbox worker emitted a non-string NDJSON frame (${typeof raw})`,
+      );
+      return;
+    }
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      if (line.trim().length === 0) continue;
+      if (session.isFinalized()) return;
       let message: ChildMessage;
       try {
         message = JSON.parse(line) as ChildMessage;
       } catch (cause) {
-        // 子进程行 JSON 损坏：暴露而非吞掉。
-        interruptRun(
-          `The workflow sandbox process emitted a line that is not valid NDJSON: ${line}`,
+        session.interruptRun(
+          `The workflow sandbox worker emitted a line that is not valid NDJSON: ${line}`,
           cause,
         );
         return;
       }
-      handleChildMessage(message, { engine, actorMap, child, failRun });
-    });
+      handleChildMessage(message, {
+        engine,
+        actorMap: session.actorMap,
+        sendResponse,
+        failRun: session.failRun,
+      });
+    }
+  });
 
-    child.on("error", (error) => {
-      interruptRun(`Could not start the workflow sandbox process: ${error.message}`, error);
-    });
+  worker.on("error", (error) => {
+    session.interruptRun(`The workflow sandbox worker failed: ${error.message}`, error);
+  });
 
-    child.on("close", (code, sig) => {
-      if (finalized) return;
-      // 子进程退出但引擎未结算：崩溃/被杀而无 complete。以 stderr 归因。
+  worker.on("exit", (code) => {
+    if (session.isFinalized()) return;
+    const reportUnexpectedExit = (): void => {
+      if (session.isFinalized()) return;
       const reason =
         stderr.trim().length > 0
           ? stderr.trim()
-          : `The workflow sandbox process exited (code=${code}, signal=${sig}) before completing`;
-      interruptRun(reason);
+          : `The workflow sandbox worker exited (code=${code}) before completing`;
+      session.interruptRun(reason);
+    };
+    // code === 0 时让出一次 setImmediate，确保同轮已入队的 complete 消息先被消费后再判意外退出；
+    // 非零退出（异常 / OOM / 强杀）直接判定中断。
+    if (code === 0) {
+      setImmediate(reportUnexpectedExit);
+    } else {
+      reportUnexpectedExit();
+    }
+  });
+
+  return session.settled;
+}
+
+interface ProcessBridgeDeps extends BridgeBaseDeps {
+  child: ChildProcess;
+}
+
+/** NDJSON stdio 桥接（`WCODE_DWF_SANDBOX_MODE=process` 降级路径）。 */
+function bridgeProcess(deps: ProcessBridgeDeps): Promise<RunSettlement> {
+  const { child, engine } = deps;
+  let stderr = "";
+  let reader: Interface | undefined;
+
+  const session = createBridgeLifecycle({
+    ...deps,
+    cleanup: () => {
+      reader?.close();
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    },
+  });
+
+  const sendResponse = (response: ResponseMessage): void => {
+    // 子进程可能已退出（取消/失败收尾）：仅在可写时写，EPIPE 等 I/O 竞态吞在此边界（run 已在结算）。
+    const stdin = child.stdin;
+    if (stdin === null || !stdin.writable) return;
+    stdin.write(`${JSON.stringify(response)}\n`, () => undefined);
+  };
+
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderr = trimTail(stderr + chunk.toString("utf8"), STDERR_LIMIT);
+  });
+  // 子进程退出后仍可能有 response 待写：给 stdin 挂 error 监听，避免 EPIPE 冒成未捕获异常。
+  child.stdin?.on("error", () => undefined);
+
+  reader = createInterface({ input: child.stdout! });
+  reader.on("line", (line) => {
+    if (line.trim().length === 0) return;
+    let message: ChildMessage;
+    try {
+      message = JSON.parse(line) as ChildMessage;
+    } catch (cause) {
+      // 子进程行 JSON 损坏：暴露而非吞掉。
+      session.interruptRun(
+        `The workflow sandbox process emitted a line that is not valid NDJSON: ${line}`,
+        cause,
+      );
+      return;
+    }
+    handleChildMessage(message, {
+      engine,
+      actorMap: session.actorMap,
+      sendResponse,
+      failRun: session.failRun,
     });
   });
+
+  child.on("error", (error) => {
+    session.interruptRun(`Could not start the workflow sandbox process: ${error.message}`, error);
+  });
+
+  child.on("close", (code, sig) => {
+    if (session.isFinalized()) return;
+    // 子进程退出但引擎未结算：崩溃/被杀而无 complete。以 stderr 归因。
+    const reason =
+      stderr.trim().length > 0
+        ? stderr.trim()
+        : `The workflow sandbox process exited (code=${code}, signal=${sig}) before completing`;
+    session.interruptRun(reason);
+  });
+
+  return session.settled;
 }
 
 interface MessageDeps {
   engine: WorkflowEngine;
   actorMap: Map<string, ActorId>;
-  child: ChildProcess;
+  sendResponse: (response: ResponseMessage) => void;
   failRun: (error: WorkflowError) => void;
 }
 
 /** 分发一条 child→parent 消息。ask/world-read 异步桥接到引擎并回 response（搭载最新预算）。 */
 function handleChildMessage(message: ChildMessage, deps: MessageDeps): void {
-  const { engine, actorMap, child, failRun } = deps;
+  const { engine, actorMap, failRun } = deps;
 
   switch (message.kind) {
     case "create-actor": {
-      // 同步处理：在任何引用该句柄的 ask 之前把映射建好（stdio FIFO 前提）。createActor 是纯同步的，
+      // 同步处理：在任何引用该句柄的 ask 之前把映射建好（FIFO 前提）。createActor 是纯同步的，
       // 若 run 已结算会同步抛错——此时没有 response 通道，捕获后归为 run 失败（多为无害的收尾竞态）。
       try {
         const actorId = engine.createActor(
@@ -533,7 +762,7 @@ function handleChildMessage(message: ChildMessage, deps: MessageDeps): void {
       }
       return;
     case "request":
-      handleRequest(message, { engine, actorMap, child, failRun });
+      handleRequest(message, deps);
       return;
     default: {
       const _exhaustive: never = message;
@@ -547,7 +776,7 @@ function handleRequest(
   message: Extract<ChildMessage, { kind: "request" }>,
   deps: MessageDeps,
 ): void {
-  const { engine, actorMap, child } = deps;
+  const { engine, actorMap, sendResponse } = deps;
 
   const respond = (ok: boolean, value: unknown, error?: WorkflowError): void => {
     const response: ResponseMessage = {
@@ -556,10 +785,7 @@ function handleRequest(
       ok,
       ...(ok ? { value } : { error: toWireError(error) }),
     };
-    // 子进程可能已退出（取消/失败收尾）：仅在可写时写，EPIPE 等 I/O 竞态吞在此边界（run 已在结算）。
-    const stdin = child.stdin;
-    if (stdin === null || !stdin.writable) return;
-    stdin.write(`${JSON.stringify(response)}\n`, () => undefined);
+    sendResponse(response);
   };
 
   let promise: Promise<unknown>;

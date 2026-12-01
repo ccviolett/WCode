@@ -1,4 +1,8 @@
-import { workflowRunStepCounts, type WorkflowRunState } from "@wcode/shared/wcode-protocol-v4";
+import {
+  workflowRunStepCounts,
+  type WorkflowRunPendingQuestion,
+  type WorkflowRunState,
+} from "@wcode/shared/wcode-protocol-v4";
 import type { ConversationRow, ConversationRowsPartition } from "@wcode/shared/wcode-protocol-v4";
 import {
   WCODE_WORKFLOWS_FOR_RUN_MAX_CANDIDATES,
@@ -13,6 +17,89 @@ import {
   isCreateWorkflowToolCall,
   isAmendWorkflowToolCall,
 } from "@/lib/workflowToolNames.js";
+
+export interface WorkflowRunsIndex {
+  readonly byRunId: ReadonlyMap<string, WorkflowRunState>;
+  readonly byToolCallId: ReadonlyMap<string, WorkflowRunState>;
+}
+
+const EMPTY_WORKFLOW_RUNS_INDEX: WorkflowRunsIndex = {
+  byRunId: new Map(),
+  byToolCallId: new Map(),
+};
+
+const workflowRunsIndexCache = new WeakMap<readonly WorkflowRunState[], WorkflowRunsIndex>();
+const workflowRunSummaryCache = new WeakMap<WorkflowRunState, WorkflowRunCardSummary>();
+const EMPTY_PENDING_QUESTION_IDS: ReadonlySet<string> = new Set();
+const workflowRunPendingQuestionIdsCache = new WeakMap<
+  readonly WorkflowRunPendingQuestion[],
+  ReadonlySet<string>
+>();
+
+/**
+ * 按 runs 数组引用缓存 O(1) 索引表（Spec 001 AC-006）：
+ * 百并发卡片各自按 runId / toolCallId 精确订阅时共用同一张索引，避免 100 次 O(N) 扫描。
+ */
+export function getWorkflowRunsIndex(
+  runs: readonly WorkflowRunState[] | undefined,
+): WorkflowRunsIndex {
+  if (!runs || runs.length === 0) return EMPTY_WORKFLOW_RUNS_INDEX;
+  let index = workflowRunsIndexCache.get(runs);
+  if (!index) {
+    const byRunId = new Map<string, WorkflowRunState>();
+    const byToolCallId = new Map<string, WorkflowRunState>();
+    for (const run of runs) {
+      byRunId.set(run.runId, run);
+      if (run.toolCallId) byToolCallId.set(run.toolCallId, run);
+    }
+    index = { byRunId, byToolCallId };
+    workflowRunsIndexCache.set(runs, index);
+  }
+  return index;
+}
+
+/**
+ * 单条 run → 卡片联接摘要，按不可变 `WorkflowRunState` 引用缓存：
+ * 未变更的 run 恒返回同一对象引用，配合 per-run selector 的 Object.is 比较消除无关重绘。
+ */
+export function workflowRunToCardSummary(run: WorkflowRunState): WorkflowRunCardSummary {
+  const cached = workflowRunSummaryCache.get(run);
+  if (cached !== undefined) return cached;
+  const { settled, total } = workflowRunStepCounts(run);
+  const summary: WorkflowRunCardSummary = {
+    runId: run.runId,
+    status: run.status,
+    ...(run.stopReason === undefined ? {} : { stopReason: run.stopReason }),
+    nodesSettled: settled,
+    // 已排程（observed）而不是全程总数：动态工作流的节点数由脚本在运行时决定。
+    nodesTotal: total,
+    agents: run.actors.length,
+    // 活投影整条带上：卡片内联的时间线要灯、药丸与墨迹。
+    run,
+    // 可恢复性是状态位（CLI 在 run-settled 载荷上按 resume 门裁定，reducer 搬运），UI 不推导。
+    ...(run.resumable === true ? { resumable: true as const } : {}),
+    // 打开请求的关联键：WorkflowRunSidePane 拿它找 CreateWorkflow 发起行（图与脚本
+    // 都在那条行上）。resume 行自己的 id 不能用——它的 display 里没有图。
+    ...(run.toolCallId ? { toolCallId: run.toolCallId } : {}),
+  };
+  workflowRunSummaryCache.set(run, summary);
+  return summary;
+}
+
+/**
+ * 单条 run 的待答问题 qid 集合，按 `run.pendingQuestions` 数组引用缓存：
+ * 节点/子代理进度更新不改 `pendingQuestions` 引用，通知行与卡片徽标不会因此重渲染。
+ */
+export function workflowRunPendingQuestionIds(run: WorkflowRunState): ReadonlySet<string> {
+  const questions = run.pendingQuestions;
+  if (!questions || questions.length === 0) return EMPTY_PENDING_QUESTION_IDS;
+  let cached = workflowRunPendingQuestionIdsCache.get(questions);
+  if (!cached) {
+    cached = new Set(questions.map((question) => question.qid));
+    workflowRunPendingQuestionIdsCache.set(questions, cached);
+  }
+  return cached;
+}
 
 /**
  * 工具卡 → dwf run 的联接（docs/dynamic-workflow/presentation.md「The tool row」）。
@@ -32,20 +119,7 @@ export function buildWorkflowRunByToolCallId(
   for (const run of runs ?? []) {
     // 没有 toolCallId 的 run 没有可点的卡片，不进表。
     if (!run.toolCallId) continue;
-    const { settled, total } = workflowRunStepCounts(run);
-    byToolCallId.set(run.toolCallId, {
-      runId: run.runId,
-      status: run.status,
-      ...(run.stopReason === undefined ? {} : { stopReason: run.stopReason }),
-      nodesSettled: settled,
-      // 已排程（observed）而不是全程总数：动态工作流的节点数由脚本在运行时决定。
-      nodesTotal: total,
-      agents: run.actors.length,
-      // 活投影整条带上：卡片内联的时间线要灯、药丸与墨迹。
-      run,
-      // 可恢复性是状态位（CLI 在 run-settled 载荷上按 resume 门裁定，reducer 搬运），UI 不推导。
-      ...(run.resumable === true ? { resumable: true as const } : {}),
-    });
+    byToolCallId.set(run.toolCallId, workflowRunToCardSummary(run));
   }
   return byToolCallId;
 }
@@ -63,20 +137,7 @@ export function buildWorkflowRunByRunId(
 ): ReadonlyMap<string, WorkflowRunCardSummary> {
   const byRunId = new Map<string, WorkflowRunCardSummary>();
   for (const run of runs ?? []) {
-    const { settled, total } = workflowRunStepCounts(run);
-    byRunId.set(run.runId, {
-      runId: run.runId,
-      status: run.status,
-      ...(run.stopReason === undefined ? {} : { stopReason: run.stopReason }),
-      nodesSettled: settled,
-      nodesTotal: total,
-      agents: run.actors.length,
-      run,
-      ...(run.resumable === true ? { resumable: true as const } : {}),
-      // 打开请求的关联键：WorkflowRunSidePane 拿它找 CreateWorkflow 发起行（图与脚本
-      // 都在那条行上）。resume 行自己的 id 不能用——它的 display 里没有图。
-      ...(run.toolCallId ? { toolCallId: run.toolCallId } : {}),
-    });
+    byRunId.set(run.runId, workflowRunToCardSummary(run));
   }
   return byRunId;
 }
@@ -111,7 +172,7 @@ export function buildWorkflowRunPendingQuestionsByRunId(
 ): ReadonlyMap<string, ReadonlySet<string>> {
   const byRunId = new Map<string, ReadonlySet<string>>();
   for (const run of runs ?? []) {
-    byRunId.set(run.runId, new Set((run.pendingQuestions ?? []).map((question) => question.qid)));
+    byRunId.set(run.runId, workflowRunPendingQuestionIds(run));
   }
   return byRunId;
 }

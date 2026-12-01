@@ -21,8 +21,114 @@ export const TRANSIENT_SESSION_EVENT_TYPES: ReadonlySet<SessionEventType> = new 
  */
 export const SEALED_TURN_TRANSIENT_GRACE_MS = 120_000;
 
+/**
+ * 单会话内存 event store 保留的 `DynamicWorkflowRunProgress` 事件上界。
+ *
+ * 原因：DWF 进度事件不带 `turnId`，不受 turn-window 淘汰约束；单会话 20~100 并发 DWF 会持续产生数万条
+ * 进度事件，无界驻留会导致内存随运行时长线性膨胀。SQLite `dwf_event` 表已承担冷回放的持久化真相源，
+ * 内存只保留有界热尾（压缩时优先整 run 淘汰已 `run-settled` 的最旧 run，避免冷回放 `excludeRunIds`
+ * 因残留半截事件而跳过 SQLite 完整回放）。
+ */
+export const WORKFLOW_PROGRESS_RETENTION_LIMIT = 512;
+
 export function isTransientSessionEvent(event: Pick<SessionEvent, "type">): boolean {
   return TRANSIENT_SESSION_EVENT_TYPES.has(event.type);
+}
+
+export function isWorkflowProgressSessionEvent(event: Pick<SessionEvent, "type">): boolean {
+  return event.type === SessionEventType.DynamicWorkflowRunProgress;
+}
+
+function readWorkflowProgressMeta(event: SessionEvent): {
+  runId?: string;
+  eventType?: string;
+} {
+  const payload = event.payload as { runId?: unknown; eventType?: unknown } | null | undefined;
+  if (!payload || typeof payload !== "object") {
+    return {};
+  }
+  return {
+    ...(typeof payload.runId === "string" && payload.runId.length > 0
+      ? { runId: payload.runId }
+      : {}),
+    ...(typeof payload.eventType === "string" && payload.eventType.length > 0
+      ? { eventType: payload.eventType }
+      : {}),
+  };
+}
+
+/**
+ * 将单会话内驻留的 `DynamicWorkflowRunProgress` 事件裁剪至 `maxRetained` 以内。
+ * 非进度事件原样保留、原始序号顺序不变；优先整 run 淘汰已终态（最后一条事件为 `run-settled`）
+ * 的最旧 run，若仍超限再按 FIFO 裁剪最旧的进度事件。
+ */
+export function compactWorkflowProgressEvents(
+  events: readonly SessionEvent[],
+  maxRetained: number = WORKFLOW_PROGRESS_RETENTION_LIMIT,
+): { events: SessionEvent[]; evicted: number } {
+  if (!Number.isFinite(maxRetained)) {
+    return { events: [...events], evicted: 0 };
+  }
+  const limit = Math.max(0, Math.floor(maxRetained));
+  let totalProgress = 0;
+  const countByRunId = new Map<string, number>();
+  // 按最近一次 `run-settled` 到达顺序记录已结算 run；同一 runId 若后续恢复运行则撤销结算态。
+  const settledRunIds = new Set<string>();
+
+  for (const event of events) {
+    if (!isWorkflowProgressSessionEvent(event)) {
+      continue;
+    }
+    totalProgress += 1;
+    const { runId, eventType } = readWorkflowProgressMeta(event);
+    if (!runId) {
+      continue;
+    }
+    countByRunId.set(runId, (countByRunId.get(runId) ?? 0) + 1);
+    if (eventType === "run-settled") {
+      settledRunIds.delete(runId);
+      settledRunIds.add(runId);
+    } else {
+      settledRunIds.delete(runId);
+    }
+  }
+
+  if (totalProgress <= limit) {
+    return { events: [...events], evicted: 0 };
+  }
+
+  let excess = totalProgress - limit;
+  const evictRunIds = new Set<string>();
+  for (const runId of settledRunIds) {
+    if (excess <= 0) {
+      break;
+    }
+    evictRunIds.add(runId);
+    excess -= countByRunId.get(runId) ?? 0;
+  }
+
+  let dropOldest = Math.max(0, excess);
+  const retained: SessionEvent[] = [];
+  let evicted = 0;
+  for (const event of events) {
+    if (!isWorkflowProgressSessionEvent(event)) {
+      retained.push(event);
+      continue;
+    }
+    const { runId } = readWorkflowProgressMeta(event);
+    if (runId && evictRunIds.has(runId)) {
+      evicted += 1;
+      continue;
+    }
+    if (dropOldest > 0) {
+      dropOldest -= 1;
+      evicted += 1;
+      continue;
+    }
+    retained.push(event);
+  }
+
+  return { events: retained, evicted };
 }
 
 /**

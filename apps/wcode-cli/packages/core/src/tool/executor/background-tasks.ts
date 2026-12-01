@@ -2,7 +2,6 @@ import {
   SessionEventType,
   traceContextToLogContext,
   type BackgroundExecutionSnapshot,
-  type ExecutionPort,
   type SessionEvent,
   type TraceContext,
   type TurnId,
@@ -59,6 +58,13 @@ type WorkflowTaskWaiter = {
   ): Promise<BackgroundTaskSnapshot | undefined>;
 };
 
+type TaskStateChangeSubscriber = {
+  onTaskStateChanged(
+    taskId: string,
+    listener: (snapshot: BackgroundTaskSnapshot | undefined) => void,
+  ): () => void;
+};
+
 /**
  * 一个工具的后台生命周期提供者。这五件事若按工具名散在五处 `if (toolCall.name === …)`，
  * 每接一个后台工具就要记得同时改齐五处——`canCancelBackgroundTask` 对 legacy `Workflow`
@@ -66,11 +72,17 @@ type WorkflowTaskWaiter = {
  * 按工具名查一次表拿到这个结构，五处分派退化成读它的字段。
  *
  * 缺省语义（字段缺席）与泛化前逐字一致：无 getSnapshot → 无快照提供者（不起 1s 轮询）；
+ * 有 subscribe → 事件驱动推送，彻底取消 1s 定时 SQLite 轮询（Spec 001 AC-014）；
  * 无 waitForTerminal → 无直接等待者；cancellable 缺省 false。
  */
 interface BackgroundTaskLifecycleProvider {
-  /** 1s 轮询的快照源。 */
+  /** 快照源（缺席 subscribe 时按 1s 轮询；具备 subscribe 时仅初始探测一次）。 */
   getSnapshot?: (taskId: string) => Promise<BackgroundTaskSnapshot | undefined>;
+  /** 事件驱动的状态变更订阅；在场时 tracker 不启动 `setInterval(1000)` 轮询。 */
+  subscribe?: (
+    taskId: string,
+    listener: (snapshot: BackgroundTaskSnapshot | undefined) => void,
+  ) => () => void;
   /** 终态直接等待者（比轮询更及时，且轮询源缺席时是唯一终态来源）。 */
   waitForTerminal?: (taskId: string) => Promise<BackgroundTaskSnapshot | undefined>;
   /** 运行中的任务是否可被用户取消；决定 started/updated payload 的 `cancellable`。 */
@@ -121,25 +133,28 @@ export class BackgroundTaskTracker {
       throw error;
     }
 
-    const hasSnapshotProvider = this.hasBackgroundTaskSnapshotProvider(toolCall);
-    const hasDirectWaiter = this.hasDirectBackgroundTaskWaiter(toolCall);
+    const provider = this.lifecycleProvider(toolCall);
+    const hasSnapshotProvider = provider.getSnapshot !== undefined;
+    const hasStateSubscription = provider.subscribe !== undefined;
+    const hasDirectWaiter = provider.waitForTerminal !== undefined;
     this.deps.logger?.info?.("Background task tracking started", {
       ...traceContextToLogContext(traceContext),
       event: "background_task.tracking.started",
       hasDirectWaiter,
       hasSnapshotProvider,
+      hasStateSubscription,
       module: "core.tool.executor",
       startedEventSkipped: settledLocalAgent,
       taskId,
       toolName: toolCall.name,
     });
 
-    if (!hasSnapshotProvider && !hasDirectWaiter) {
-      this.deps.logger?.info?.("Background task tracking lost without snapshot source", {
+    const emitLostTask = async (message: string, reason: string): Promise<void> => {
+      this.deps.logger?.info?.(message, {
         ...traceContextToLogContext(traceContext),
         event: "background_task.tracking.lost",
         module: "core.tool.executor",
-        reason: "missing_snapshot_source",
+        reason,
         taskId,
         toolName: toolCall.name,
       });
@@ -158,6 +173,13 @@ export class BackgroundTaskTracker {
         traceContext,
         turnId,
       );
+    };
+
+    if (!hasSnapshotProvider && !hasDirectWaiter && !hasStateSubscription) {
+      await emitLostTask(
+        "Background task tracking lost without snapshot source",
+        "missing_snapshot_source",
+      );
       this.backgroundPollers.delete(taskId);
       return;
     }
@@ -174,11 +196,16 @@ export class BackgroundTaskTracker {
     let polling = false;
     let stopped = false;
     let timer: ReturnType<typeof setInterval> | undefined;
+    let unsubscribeState: (() => void) | undefined;
     let maxRuntimeTimer: ReturnType<typeof setTimeout> | undefined;
 
     const stopTracking = () => {
       if (timer) clearInterval(timer);
       timer = undefined;
+      if (unsubscribeState) {
+        unsubscribeState();
+        unsubscribeState = undefined;
+      }
       if (maxRuntimeTimer) clearTimeout(maxRuntimeTimer);
       maxRuntimeTimer = undefined;
       this.backgroundPollers.delete(taskId);
@@ -235,29 +262,7 @@ export class BackgroundTaskTracker {
       completing = true;
       try {
         if (!snapshot) {
-          this.deps.logger?.info?.("Background task terminal snapshot missing", {
-            ...traceContextToLogContext(traceContext),
-            event: "background_task.tracking.lost",
-            module: "core.tool.executor",
-            reason: "snapshot_missing",
-            taskId,
-            toolName: toolCall.name,
-          });
-          updateRuntimeBackgroundTask(this.deps, toolCall, taskId, "lost");
-          this.maybeEnqueueBackgroundTaskNotification(
-            toolCall,
-            taskId,
-            "lost",
-            undefined,
-            traceContext,
-            output,
-          );
-          await this.emitBackgroundTaskEvent(
-            SessionEventType.BackgroundTaskCompleted,
-            this.backgroundTaskPayload(toolCall, taskId, "lost", undefined, output),
-            traceContext,
-            turnId,
-          );
+          await emitLostTask("Background task terminal snapshot missing", "snapshot_missing");
           stopped = true;
           stopTracking();
           return;
@@ -266,7 +271,7 @@ export class BackgroundTaskTracker {
         if (snapshot.status === "running") {
           updateRuntimeBackgroundTask(this.deps, toolCall, taskId, "running", snapshot);
           await emitRunningUpdate(snapshot);
-          if (!hasSnapshotProvider) {
+          if (!hasSnapshotProvider && !hasStateSubscription) {
             stopped = true;
             stopTracking();
           }
@@ -323,23 +328,27 @@ export class BackgroundTaskTracker {
       }
     };
 
+    const handleSnapshot = async (snapshot: BackgroundTaskSnapshot | undefined): Promise<void> => {
+      if (stopped || completing) return;
+      if (!snapshot) {
+        await emitTerminalSnapshot(undefined);
+        return;
+      }
+
+      if (snapshot.status === "running") {
+        await emitRunningUpdate(snapshot);
+        return;
+      }
+
+      await emitTerminalSnapshot(snapshot);
+    };
+
     const poll = async () => {
       if (polling || stopped || !hasSnapshotProvider) return;
       polling = true;
       try {
-        const snapshot = await this.getBackgroundTaskSnapshot(toolCall, taskId);
-        if (stopped || completing) return;
-        if (!snapshot) {
-          await emitTerminalSnapshot(undefined);
-          return;
-        }
-
-        if (snapshot.status === "running") {
-          await emitRunningUpdate(snapshot);
-          return;
-        }
-
-        await emitTerminalSnapshot(snapshot);
+        const snapshot = await provider.getSnapshot?.(taskId);
+        await handleSnapshot(snapshot);
       } catch (error) {
         this.deps.logger?.warn("Background task polling failed", {
           ...traceContextToLogContext(traceContext),
@@ -354,7 +363,7 @@ export class BackgroundTaskTracker {
 
     const waitForCompletion = async () => {
       try {
-        const snapshot = await this.waitForBackgroundTaskSnapshot(toolCall, taskId);
+        const snapshot = await provider.waitForTerminal?.(taskId);
         await emitTerminalSnapshot(snapshot);
       } catch (error) {
         this.deps.logger?.warn("Background task wait failed", {
@@ -363,14 +372,38 @@ export class BackgroundTaskTracker {
           module: "core.tool.executor",
           taskId,
         });
-        if (!hasSnapshotProvider) {
+        if (!hasSnapshotProvider && !hasStateSubscription) {
           stopped = true;
           stopTracking();
         }
       }
     };
 
-    if (hasSnapshotProvider) {
+    if (hasStateSubscription) {
+      // 事件驱动路径（Spec 001 AC-014）：先注册推送订阅再执行一次初始快照读取，
+      // 既防“订阅与首读间恰好结算”漏终态，又彻底取消 100× setInterval(1000) SQLite 轮询。
+      const unsubscribe = provider.subscribe!(taskId, (snapshot) => {
+        if (stopped) return;
+        void track(
+          handleSnapshot(snapshot).catch((error) => {
+            this.deps.logger?.warn("Background task state subscription handler failed", {
+              ...traceContextToLogContext(traceContext),
+              errorMessage: error instanceof Error ? error.message : String(error),
+              module: "core.tool.executor",
+              taskId,
+            });
+          }),
+        );
+      });
+      if (stopped) {
+        unsubscribe();
+      } else {
+        unsubscribeState = unsubscribe;
+      }
+      if (hasSnapshotProvider && !stopped) {
+        await track(poll());
+      }
+    } else if (hasSnapshotProvider) {
       timer = setInterval(() => {
         void track(poll());
       }, 1_000);
@@ -643,7 +676,7 @@ export class BackgroundTaskTracker {
     const description = typeof input.description === "string" ? input.description : undefined;
     const result = snapshot && "result" in snapshot ? snapshot.result : undefined;
     const outputMetadata = backgroundTaskOutputMetadata(snapshot, output);
-    const notificationStatus = normalizeBashTaskNotificationStatus(status);
+    const notificationStatus = normalizeBackgroundTaskNotificationStatus(status);
     const summary = buildBackgroundTaskSummary({
       command,
       description,
@@ -747,28 +780,6 @@ export class BackgroundTaskTracker {
     });
   }
 
-  private hasBackgroundTaskSnapshotProvider(toolCall: ExecutableToolCall): boolean {
-    return this.lifecycleProvider(toolCall).getSnapshot !== undefined;
-  }
-
-  private hasDirectBackgroundTaskWaiter(toolCall: ExecutableToolCall): boolean {
-    return this.lifecycleProvider(toolCall).waitForTerminal !== undefined;
-  }
-
-  private async waitForBackgroundTaskSnapshot(
-    toolCall: ExecutableToolCall,
-    taskId: string,
-  ): Promise<BackgroundTaskSnapshot | undefined> {
-    return this.lifecycleProvider(toolCall).waitForTerminal?.(taskId);
-  }
-
-  private async getBackgroundTaskSnapshot(
-    toolCall: ExecutableToolCall,
-    taskId: string,
-  ): Promise<BackgroundTaskSnapshot | undefined> {
-    return this.lifecycleProvider(toolCall).getSnapshot?.(taskId);
-  }
-
   /**
    * 按工具名解析后台生命周期提供者。每个分支只描述"这个工具的四件事分别由哪个端口承担"，
    * 与泛化前的五处 if 一一对应，语义逐字保持。
@@ -796,8 +807,12 @@ export class BackgroundTaskTracker {
       // 语义沿用原始工具行的 parentToolCallId，两条入口对 tracker 完全同构。
       const port = deps.dynamicWorkflowRunPort;
       if (port === undefined) return {};
+      const subscribe = hasMethod<TaskStateChangeSubscriber>(port, "onTaskStateChanged")
+        ? port.onTaskStateChanged.bind(port)
+        : undefined;
       return {
         getSnapshot: (taskId: string) => port.getTask(taskId),
+        ...(subscribe ? { subscribe } : {}),
         ...(typeof port.waitForTask === "function"
           ? { waitForTerminal: (taskId: string) => port.waitForTask(taskId) }
           : {}),
@@ -808,7 +823,9 @@ export class BackgroundTaskTracker {
     if (toolCall.name === "Workflow") {
       // legacy Workflow：只有快照与等待，没有取消——停止入口从未接过（保持泛化前的 false）。
       const getTask = deps.workflowPort?.getTask;
-      const waiter = getWorkflowTaskWaiter(deps.workflowPort);
+      const waiter = hasMethod<WorkflowTaskWaiter>(deps.workflowPort, "waitForTask")
+        ? deps.workflowPort
+        : undefined;
       return {
         ...(getTask
           ? { getSnapshot: (taskId: string) => getTask.call(deps.workflowPort, taskId) }
@@ -818,27 +835,22 @@ export class BackgroundTaskTracker {
       };
     }
 
-    if (toolCall.name === "Bash") {
-      const waiter = getBackgroundTaskWaiter(deps.executionPort);
-      const getBackgroundTask = deps.executionPort?.getBackgroundTask;
-      return {
-        ...(getBackgroundTask
-          ? { getSnapshot: (taskId: string) => getBackgroundTask.call(deps.executionPort, taskId) }
-          : {}),
-        ...(waiter
-          ? { waitForTerminal: (taskId: string) => waiter.waitForBackgroundTask(taskId) }
-          : {}),
-        cancellable: Boolean(deps.executionPort?.cancelBackgroundTask),
-      };
-    }
-
-    // 其余工具沿用 executionPort 的通用后台面（无直接等待者），与泛化前一致。
-    const getBackgroundTask = deps.executionPort?.getBackgroundTask;
+    // Bash 与其余工具共用 executionPort 的后台面；仅 Bash 接直接等待者 waitForBackgroundTask。
+    const executionPort = deps.executionPort;
+    const getBackgroundTask = executionPort?.getBackgroundTask;
+    const waiter =
+      toolCall.name === "Bash" &&
+      hasMethod<BackgroundTaskWaiter>(executionPort, "waitForBackgroundTask")
+        ? executionPort
+        : undefined;
     return {
       ...(getBackgroundTask
-        ? { getSnapshot: (taskId: string) => getBackgroundTask.call(deps.executionPort, taskId) }
+        ? { getSnapshot: (taskId: string) => getBackgroundTask.call(executionPort, taskId) }
         : {}),
-      cancellable: Boolean(deps.executionPort?.cancelBackgroundTask),
+      ...(waiter
+        ? { waitForTerminal: (taskId: string) => waiter.waitForBackgroundTask(taskId) }
+        : {}),
+      cancellable: Boolean(executionPort?.cancelBackgroundTask),
     };
   }
 }
@@ -853,29 +865,27 @@ function isBackgroundTaskLaunch(
 
 type BashTaskNotificationStatus = "completed" | "failed" | "killed";
 
-function normalizeBashTaskNotificationStatus(status: string): BashTaskNotificationStatus {
-  return normalizeBackgroundTaskNotificationStatus(status);
-}
-
 function normalizeBackgroundTaskNotificationStatus(status: string): BashTaskNotificationStatus {
-  switch (status) {
-    case "completed":
-      return "completed";
-    case "cancelled":
-    case "timed_out":
-    case "killed":
-    case "stopped":
-      return "killed";
-    default:
-      return "failed";
+  if (status === "completed") return "completed";
+  if (
+    status === "cancelled" ||
+    status === "timed_out" ||
+    status === "killed" ||
+    status === "stopped"
+  ) {
+    return "killed";
   }
+  return "failed";
 }
 
 function resolveBashBackgroundResultTitle(toolCall: ExecutableToolCall, taskId: string): string {
   const input = isRecord(toolCall.input) ? toolCall.input : {};
-  const description = stringField(input, "description")?.trim();
-  const command = stringField(input, "command")?.trim();
-  return description || command || toolCall.name || taskId;
+  return (
+    stringField(input, "description")?.trim() ||
+    stringField(input, "command")?.trim() ||
+    toolCall.name ||
+    taskId
+  );
 }
 
 function buildBackgroundTaskSummary(input: {
@@ -889,14 +899,13 @@ function buildBackgroundTaskSummary(input: {
   const prefix = `Background command "${subject}"`;
   // Provider-visible summary 保持简洁；完整输出路径由 task-notification 的 output-file 字段承载。
   if (input.lost) return `${prefix} failed because its in-process state was lost`;
-  switch (input.status) {
-    case "completed":
-      return `${prefix} completed${input.exitCode !== undefined ? ` (exit code ${input.exitCode})` : ""}`;
-    case "failed":
-      return `${prefix} failed${input.exitCode !== undefined ? ` with exit code ${input.exitCode}` : ""}`;
-    case "killed":
-      return `${prefix} was stopped`;
+  if (input.status === "completed") {
+    return `${prefix} completed${input.exitCode !== undefined ? ` (exit code ${input.exitCode})` : ""}`;
   }
+  if (input.status === "failed") {
+    return `${prefix} failed${input.exitCode !== undefined ? ` with exit code ${input.exitCode}` : ""}`;
+  }
+  return `${prefix} was stopped`;
 }
 
 function stringField(record: Record<string, unknown> | undefined, key: string): string | undefined {
@@ -904,20 +913,8 @@ function stringField(record: Record<string, unknown> | undefined, key: string): 
   return typeof value === "string" ? value : undefined;
 }
 
-function getBackgroundTaskWaiter(
-  executionPort: ExecutionPort | undefined,
-): BackgroundTaskWaiter | undefined {
-  const candidate = executionPort as Partial<BackgroundTaskWaiter> | undefined;
-  return typeof candidate?.waitForBackgroundTask === "function"
-    ? (candidate as BackgroundTaskWaiter)
-    : undefined;
-}
-
-function getWorkflowTaskWaiter(workflowPort: unknown): WorkflowTaskWaiter | undefined {
-  const candidate = workflowPort as Partial<WorkflowTaskWaiter> | undefined;
-  return typeof candidate?.waitForTask === "function"
-    ? (candidate as WorkflowTaskWaiter)
-    : undefined;
+function hasMethod<T extends object>(target: unknown, key: keyof T): target is T {
+  return typeof (target as Partial<T> | undefined)?.[key] === "function";
 }
 
 /**

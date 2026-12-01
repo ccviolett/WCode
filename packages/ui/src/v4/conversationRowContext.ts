@@ -15,6 +15,7 @@ import type { Theme } from "@/useTheme.js";
 import type { ModelSelectionView } from "@wcode/services";
 import type { WCodeWorkflowsForRunCandidate } from "@wcode/shared";
 import type { ConversationAttachmentReadParams, ConversationTransport } from "@/v4/transport.js";
+import type { ConversationProjectionStore } from "@/v4/conversationProjectionStore.js";
 import type {
   OpenPlanDetailSideTabRequest,
   OpenWorkflowActorSessionSideTabRequest,
@@ -145,28 +146,24 @@ export interface ConversationRowRenderContext {
    */
   onOpenWorkflowWorkspace?: (request: OpenWorkflowWorkspaceSideTabRequest) => void;
   /**
-   * CreateWorkflow 工具调用 → workflow run 摘要的解析表，由宿主从 `workflowRuns` 投影建立。
-   *
-   * run 身份必须走投影而不是工具输出：`workflowRunSchema.toolCallId` 就是为这个关联而存在的
-   * （「工具卡 → 详情页的关联键」），而 v4 工具行的 output 只剩一句散文，
-   * `status` / `backgroundTaskId` 这些结构化字段被 formatModelContent 丢掉了。
-   *
-   * 值带状态与步数而不只是 runId：命中即卡片进入 run 态（紧凑可点卡），那张卡要渲染
-   * 实时状态词与进度，联接一次就把它们算完（`workflowRunCardJoin.ts`）。
+   * 稳定的会话投影 store 引用（Spec 001 AC-006）：
+   * 供工作流卡片、工具行与通知行按 `runId` / `toolCallId` 精确订阅，不再把高频 `workflowRuns`
+   * 整张表塞进 `rowContext`，从而避免单个 DWF 进度更新击穿 `ConversationTimeline` 与其余 99 张卡片的 memo。
+   */
+  projectionStore?: ConversationProjectionStore | null;
+  /**
+   * @deprecated 仅保留给无 live store 的静态/fixture 渲染兜底；`SessionPane` 不再注入此字段，
+   * 实时场景统一通过 `projectionStore` + `useWorkflowRunSummaryByToolCallId` 精确订阅。
    */
   workflowRunByToolCallId?: ReadonlyMap<string, WorkflowRunCardSummary>;
   /**
-   * runId 键的同源联接表（`workflowRunCardJoin.buildWorkflowRunByRunId`）。给
-   * ResumeWorkflowRun 的工具行用：投影里 run.toolCallId 跨 resume 沿用**原始
-   * CreateWorkflow 行**（join 不断链的刻意语义），resume 行按 toolCallId 永远查不到，
-   * 但它的 display 载荷带着 runId——按 runId 联接同一份投影。
+   * @deprecated 仅保留给无 live store 的静态/fixture 渲染兜底；`SessionPane` 不再注入此字段，
+   * 实时场景统一通过 `projectionStore` + `useWorkflowRunSummaryByRunId` 精确订阅。
    */
   workflowRunByRunId?: ReadonlyMap<string, WorkflowRunCardSummary>;
   /**
-   * runId → 该 run 当前停驻的 qid 集合，由宿主从**活投影**（不掺 journal 兜底）建立
-   * （`workflowRunCardJoin.buildWorkflowRunPendingQuestionsByRunId`）。Workflow 通知 manifest
-   * 的升级条目据此做 Waiting→Answered 翻转：键在场 ⟺ run 在活投影里，值含 qid = Waiting、
-   * 不含 = Answered、整键缺席 = run 不在场（中性 Question）。
+   * @deprecated 仅保留给无 live store 的静态/fixture 渲染兜底；`SessionPane` 不再注入此字段，
+   * 实时场景统一通过 `projectionStore` + `useWorkflowPendingQuestionsByRunId` 精确订阅。
    */
   workflowRunPendingQuestionsByRunId?: ReadonlyMap<string, ReadonlySet<string>>;
   /**

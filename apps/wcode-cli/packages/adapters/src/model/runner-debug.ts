@@ -41,6 +41,11 @@ const MAX_DEBUG_SESSION_BYTES = 256 * 1024 * 1024;
 const MAX_ROLLOUT_BASELINE_MESSAGES = 64;
 const MAX_DEBUG_BASELINE_MESSAGES = 256;
 const FINGERPRINT_STRING_LIMIT = 512;
+// workflow_child 高并发（20~100）时若走 model-io 同步落盘与 3 文件轮转，并发 actor 会反复互删文件并重写基线。
+// 默认跳过，仅在显式配置 WCODE_DEBUG_WORKFLOW_MODEL_IO=1 时开启排障落盘（Spec 001 AC-004）。
+const WCODE_DEBUG_WORKFLOW_MODEL_IO_ENV = "WCODE_DEBUG_WORKFLOW_MODEL_IO";
+// modelIOCompactionStates 内存缓存上界（LRU 淘汰最旧条目），防止长进程跨数百个会话泄漏内存。
+const MAX_MODEL_IO_COMPACTION_STATES = 64;
 
 interface ModelIOCollectionState {
   count: number;
@@ -61,6 +66,64 @@ interface ModelIOCompactionState {
 
 const modelIOCompactionStates = new Map<string, ModelIOCompactionState>();
 
+function getModelIOCompactionState(filePath: string): ModelIOCompactionState | undefined {
+  const state = modelIOCompactionStates.get(filePath);
+  if (state === undefined) return undefined;
+  modelIOCompactionStates.delete(filePath);
+  modelIOCompactionStates.set(filePath, state);
+  return state;
+}
+
+function setModelIOCompactionState(filePath: string, state: ModelIOCompactionState): void {
+  modelIOCompactionStates.delete(filePath);
+  modelIOCompactionStates.set(filePath, state);
+  while (modelIOCompactionStates.size > MAX_MODEL_IO_COMPACTION_STATES) {
+    const oldestKey = modelIOCompactionStates.keys().next().value;
+    if (oldestKey === undefined) break;
+    modelIOCompactionStates.delete(oldestKey);
+  }
+}
+
+function isWorkflowChildTag(value: string | undefined): boolean {
+  return value === "workflow_child" || value === "nested_workflow_child";
+}
+
+export function isWorkflowChildModelIORequest(request: AiSdkModelTextRequest): boolean {
+  const metadata = request.metadata ?? {};
+  const sessionId = stringMetadata(metadata.sessionId);
+  return (
+    isWorkflowChildTag(stringMetadata(metadata.querySource)) ||
+    isWorkflowChildTag(stringMetadata(metadata.taskType)) ||
+    isWorkflowChildTag(request.modelCall?.actorKind as string | undefined) ||
+    (sessionId !== undefined && (sessionId.startsWith("sess_dwf-") || sessionId.startsWith("dwf-")))
+  );
+}
+
+export function shouldSkipWorkflowChildModelIO(
+  request: AiSdkModelTextRequest,
+  env: EnvRecord = process.env,
+): boolean {
+  return isWorkflowChildModelIORequest(request) && env[WCODE_DEBUG_WORKFLOW_MODEL_IO_ENV] !== "1";
+}
+
+function buildModelIORequestPayload(
+  request: AiSdkModelTextRequest,
+  options: AiSdkGenerateTextOptions | AiSdkStreamTextOptions,
+  requestBody: unknown,
+): Record<string, unknown> {
+  return {
+    body: redactAnthropicRequestMetadata(requestBody),
+    headers: options.headers,
+    maxOutputTokens: options.maxOutputTokens,
+    messages: request.messages,
+    providerOptions: request.providerOptions,
+    sdkMessages: options.messages,
+    temperature: request.temperature,
+    toolChoice: request.toolChoice,
+    toolNames: request.tools?.map((toolContract) => toolContract.name) ?? [],
+  };
+}
+
 export function shouldRecordModelIO(env: EnvRecord): boolean {
   // 开发态与生产态都记录(分别落到 debug / rollout 目录);仅测试态(WCODE_RUNTIME_ENV=test)不写,
   // 避免单测产生磁盘副作用。未设时按生产处理(记录到 rollout,带条数上限)。
@@ -76,6 +139,7 @@ export function isDevelopmentModelIOEnv(env: EnvRecord): boolean {
 export function recordGenerateTextDebug(input: {
   attempt: number;
   debugDir?: string;
+  env?: EnvRecord;
   error?: unknown;
   isDev: boolean;
   modelIoFullRetentionEnabled: boolean;
@@ -88,7 +152,7 @@ export function recordGenerateTextDebug(input: {
   result?: AiSdkGenerateTextResult;
   startedAt: number;
 }): void {
-  if (!input.recordModelIO) {
+  if (!input.recordModelIO || shouldSkipWorkflowChildModelIO(input.request, input.env)) {
     return;
   }
 
@@ -113,21 +177,8 @@ export function recordGenerateTextDebug(input: {
       error: input.error ? serializeError(input.error) : undefined,
       requestId: input.requestId,
       attempt: input.attempt,
-      model: {
-        modelId: input.resolved.modelId,
-        providerId: input.resolved.providerId,
-      },
-      request: {
-        body: redactAnthropicRequestMetadata(requestBody),
-        headers: input.options.headers,
-        maxOutputTokens: input.options.maxOutputTokens,
-        messages: input.request.messages,
-        providerOptions: input.request.providerOptions,
-        sdkMessages: input.options.messages,
-        temperature: input.request.temperature,
-        toolChoice: input.request.toolChoice,
-        toolNames: input.request.tools?.map((toolContract) => toolContract.name) ?? [],
-      },
+      model: { modelId: input.resolved.modelId, providerId: input.resolved.providerId },
+      request: buildModelIORequestPayload(input.request, input.options, requestBody),
       response: input.result
         ? {
             body: resultWithMetadata?.response?.body,
@@ -174,6 +225,7 @@ export function recordGenerateTextDebug(input: {
 export async function recordStreamTextDebug(input: {
   attempt: number;
   debugDir?: string;
+  env?: EnvRecord;
   error?: unknown;
   isDev: boolean;
   modelIoFullRetentionEnabled: boolean;
@@ -186,7 +238,7 @@ export async function recordStreamTextDebug(input: {
   result?: AiSdkStreamTextResult;
   startedAt: number;
 }): Promise<void> {
-  if (!input.recordModelIO) {
+  if (!input.recordModelIO || shouldSkipWorkflowChildModelIO(input.request, input.env)) {
     return;
   }
 
@@ -222,21 +274,8 @@ export async function recordStreamTextDebug(input: {
         error: input.error ? serializeError(input.error) : undefined,
         requestId: input.requestId,
         attempt: input.attempt,
-        model: {
-          modelId: input.resolved.modelId,
-          providerId: input.resolved.providerId,
-        },
-        request: {
-          body: redactAnthropicRequestMetadata(requestBody),
-          headers: input.options.headers,
-          maxOutputTokens: input.options.maxOutputTokens,
-          messages: input.request.messages,
-          providerOptions: input.request.providerOptions,
-          sdkMessages: input.options.messages,
-          temperature: input.request.temperature,
-          toolChoice: input.request.toolChoice,
-          toolNames: input.request.tools?.map((toolContract) => toolContract.name) ?? [],
-        },
+        model: { modelId: input.resolved.modelId, providerId: input.resolved.providerId },
+        request: buildModelIORequestPayload(input.request, input.options, requestBody),
         response: aggregate
           ? {
               body: aggregate.responseBody,
@@ -318,19 +357,7 @@ interface StreamModelIOAggregate {
 async function resolveStreamModelIOAggregate(
   result: AiSdkStreamTextResult,
 ): Promise<StreamModelIOAggregate> {
-  const streamResult = result as unknown as {
-    text?: Promise<unknown>;
-    reasoning?: Promise<unknown>;
-    finishReason?: Promise<unknown>;
-    totalUsage?: Promise<unknown>;
-    usage?: Promise<unknown>;
-    toolResults?: Promise<unknown>;
-    sources?: Promise<unknown>;
-    providerMetadata?: Promise<unknown>;
-    request?: Promise<unknown>;
-    response?: Promise<unknown>;
-  };
-
+  const s = result as unknown as Record<string, Promise<unknown> | undefined>;
   const [
     text,
     reasoning,
@@ -343,23 +370,21 @@ async function resolveStreamModelIOAggregate(
     request,
     response,
   ] = await Promise.all([
-    settleModelIOValue(streamResult.text),
-    settleModelIOValue(streamResult.reasoning),
-    settleModelIOValue(streamResult.finishReason),
-    settleModelIOValue(streamResult.totalUsage),
-    settleModelIOValue(streamResult.usage),
-    settleModelIOValue(streamResult.toolResults),
-    settleModelIOValue(streamResult.sources),
-    settleModelIOValue(streamResult.providerMetadata),
-    settleModelIOValue(streamResult.request),
-    settleModelIOValue(streamResult.response),
+    settleModelIOValue(s.text),
+    settleModelIOValue(s.reasoning),
+    settleModelIOValue(s.finishReason),
+    settleModelIOValue(s.totalUsage),
+    settleModelIOValue(s.usage),
+    settleModelIOValue(s.toolResults),
+    settleModelIOValue(s.sources),
+    settleModelIOValue(s.providerMetadata),
+    settleModelIOValue(s.request),
+    settleModelIOValue(s.response),
   ]);
-
   const requestRecord = (request ?? undefined) as { body?: unknown } | undefined;
   const responseRecord = (response ?? undefined) as
     | { id?: unknown; modelId?: unknown; headers?: unknown; body?: unknown }
     | undefined;
-
   return {
     text,
     reasoning,
@@ -488,7 +513,7 @@ function writeModelIODebugRecord(
       // 全量保留仍经过统一脱敏边界，但跳过轮转、限额重置、生产裁剪和上下文压缩。
       // 这是用户显式选择的诊断模式；更新 compaction state 使关闭后下一次 bounded 写入可平滑续接。
       appendFileSync(filePath, `${stringifyDebugRecord(sanitizedRecord)}\n`, "utf8");
-      modelIOCompactionStates.set(filePath, buildModelIOCompactionState(sanitizedRecord));
+      setModelIOCompactionState(filePath, buildModelIOCompactionState(sanitizedRecord));
       return;
     }
     // 生产态(rollout)做容量上限,避免长期运行把磁盘刷爆;开发态(debug)也保留更高的单文件上限。
@@ -502,7 +527,7 @@ function writeModelIODebugRecord(
     const resetForSizeLimit = existingBytes >= maxSessionBytes;
     const preparedRecord = prepareModelIORecordForWrite(sanitizedRecord, development);
     const previousState =
-      fileExists && !resetForSizeLimit ? modelIOCompactionStates.get(filePath) : undefined;
+      fileExists && !resetForSizeLimit ? getModelIOCompactionState(filePath) : undefined;
     const compacted = compactModelIORecord(preparedRecord, previousState, {
       maxBaselineMessages: development
         ? MAX_DEBUG_BASELINE_MESSAGES
@@ -528,7 +553,7 @@ function writeModelIODebugRecord(
     } else {
       appendFileSync(filePath, line, "utf8");
     }
-    modelIOCompactionStates.set(filePath, buildModelIOCompactionState(preparedRecord));
+    setModelIOCompactionState(filePath, buildModelIOCompactionState(preparedRecord));
   } catch {
     // Model I/O debug logging must never affect the model request path.
   }

@@ -1,4 +1,12 @@
-import { useMemo, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 import {
   MessageCircleQuestionIcon,
   RotateCcwIcon,
@@ -14,8 +22,12 @@ import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import type { WorkflowCausalityGraphData } from "@/components/workflow-graph/types.js";
 import { useWCodeIntl } from "@/i18n/IntlProvider.js";
 import type { WorkflowRunCardSummary } from "@/ToolCallBlocks/fileSummaryTypes.js";
-import type { HoleLabels } from "./timeline-holes.js";
-import { buildWorkflowTimeline, type TimelinePill } from "./timeline-model.js";
+import type { HoleLabels, TimelineFill } from "./timeline-holes.js";
+import {
+  buildWorkflowTimeline,
+  type TimelinePill,
+  type TimelineStation,
+} from "./timeline-model.js";
 import { workflowCardDetail } from "./timeline-summary.js";
 import { HolesWaitingChip } from "./WorkflowHoleParts.js";
 import {
@@ -79,7 +91,16 @@ export interface WorkflowRunDigestProps {
   testIdKey: string;
 }
 
-export function WorkflowRunDigest({
+// 去掉箭头不代表取消折叠。仅空白区域切换，子控件继续执行各自的操作。
+function hitsDigestControl(target: EventTarget | null, root: HTMLElement): boolean {
+  const control =
+    target instanceof Element
+      ? target.closest("button, a, input, textarea, select, [role='button']")
+      : null;
+  return control !== null && control !== root;
+}
+
+export const WorkflowRunDigest = memo(function WorkflowRunDigest({
   graph,
   holeLabels,
   name,
@@ -119,14 +140,48 @@ export function WorkflowRunDigest({
           },
     [expanded, model],
   );
-  // 去掉箭头不代表取消折叠。仅空白区域切换，子控件继续执行各自的操作。
-  const hitsControl = (target: EventTarget | null, root: HTMLElement) => {
-    const control =
-      target instanceof Element
-        ? target.closest("button, a, input, textarea, select, [role='button']")
-        : null;
-    return control !== null && control !== root;
-  };
+  const shownStationsRef = useRef<readonly TimelineStation[] | undefined>(shown?.stations);
+  shownStationsRef.current = shown?.stations;
+
+  const handleOpenDetails = useCallback(() => {
+    onOpenRun?.();
+  }, [onOpenRun]);
+  const handleOpenMore = useCallback(
+    (station: TimelineStation) => {
+      onOpenRun?.({ phaseId: station.id });
+    },
+    [onOpenRun],
+  );
+  // 补全的头：开侧板、落到它写下的第一站（那一站的节头就是补全的标题）。
+  const handleOpenFill = useCallback(
+    (fill: TimelineFill) => {
+      const first = shownStationsRef.current?.[fill.from];
+      if (first !== undefined) onOpenRun?.({ phaseId: first.id });
+    },
+    [onOpenRun],
+  );
+  const handleSectionClick = useCallback(
+    (event: MouseEvent<HTMLElement>) => {
+      if (hasRail && !hitsDigestControl(event.target, event.currentTarget)) {
+        setExpanded((value) => !value);
+      }
+    },
+    [hasRail],
+  );
+  const handleSectionKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLElement>) => {
+      if (
+        !hasRail ||
+        hitsDigestControl(event.target, event.currentTarget) ||
+        (event.key !== "Enter" && event.key !== " ")
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setExpanded((value) => !value);
+    },
+    [hasRail],
+  );
 
   const format = intl.formatMessage.bind(intl);
   // 卡上刻意**不**画 lineage：
@@ -162,7 +217,7 @@ export function WorkflowRunDigest({
       <button
         className="wf-arrive flex shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[color-mix(in_oklab,var(--color-warning)_12%,transparent)] py-0.5 pl-1.5 pr-2 text-ui-xs font-medium text-warning outline-none transition-colors hover:bg-[color-mix(in_oklab,var(--color-warning)_20%,transparent)] focus-visible:ring-2 focus-visible:ring-ring/40"
         data-testid="workflow-digest-questions"
-        onClick={() => onOpenRun()}
+        onClick={handleOpenDetails}
         type="button"
       >
         <MessageCircleQuestionIcon aria-hidden className="size-3" />
@@ -178,7 +233,7 @@ export function WorkflowRunDigest({
         {questions}
         <HolesWaitingChip
           count={holesWaiting}
-          {...(onOpenRun === undefined ? {} : { onOpen: () => onOpenRun() })}
+          {...(onOpenRun === undefined ? {} : { onOpen: handleOpenDetails })}
         />
       </>
     );
@@ -225,20 +280,8 @@ export function WorkflowRunDigest({
       role={hasRail ? "button" : undefined}
       tabIndex={hasRail ? 0 : undefined}
       aria-expanded={hasRail ? expanded : undefined}
-      onClick={(event) => {
-        if (hasRail && !hitsControl(event.target, event.currentTarget))
-          setExpanded((value) => !value);
-      }}
-      onKeyDown={(event) => {
-        if (
-          !hasRail ||
-          hitsControl(event.target, event.currentTarget) ||
-          (event.key !== "Enter" && event.key !== " ")
-        )
-          return;
-        event.preventDefault();
-        setExpanded((value) => !value);
-      }}
+      onClick={handleSectionClick}
+      onKeyDown={handleSectionKeyDown}
     >
       <WorkflowCardHeader
         detail={cardDetail?.detail}
@@ -258,7 +301,7 @@ export function WorkflowRunDigest({
             </>
           )
         }
-        {...(onOpenRun === undefined ? {} : { onOpenDetails: () => onOpenRun() })}
+        {...(onOpenRun === undefined ? {} : { onOpenDetails: handleOpenDetails })}
       />
       {shown === undefined || !hasRail ? null : (
         // 收起时只隐藏代理，保留阶段线作为运行进度概览。
@@ -275,12 +318,8 @@ export function WorkflowRunDigest({
             {...(onOpenRun === undefined
               ? {}
               : {
-                  onOpenMore: (station) => onOpenRun({ phaseId: station.id }),
-                  // 补全的头：开侧板、落到它写下的第一站（那一站的节头就是补全的标题）。
-                  onOpenFill: (fill) => {
-                    const first = shown.stations[fill.from];
-                    if (first !== undefined) onOpenRun({ phaseId: first.id });
-                  },
+                  onOpenMore: handleOpenMore,
+                  onOpenFill: handleOpenFill,
                 })}
           />
         </div>
@@ -303,7 +342,7 @@ export function WorkflowRunDigest({
       ) : null}
     </section>
   );
-}
+});
 
 /**
  * 表头的 Configure 钮：滑杆图标的 ghost

@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import type { WorkflowRunArtifactSummary } from "@wcode/shared/wcode-protocol-v4";
 import {
   WorkflowCompletionCard,
@@ -20,6 +20,7 @@ import {
 } from "@/project-workflow/WorkflowRunSaveControls.js";
 import type { ConversationRowRenderContext } from "@/v4/conversationRowContext.js";
 import { WorkflowArtifactTilePreview } from "@/app-shell/workflow-artifacts/WorkflowArtifactTilePreview.js";
+import { useWorkflowRunSummaryByRunId } from "@/v4/useConversationProjection.js";
 import { useHasV4Conversation } from "@/v4/V4ConversationContext.js";
 import type { WorkflowTurnCompletion } from "@/v4/workflowTurnCompletion.js";
 
@@ -33,7 +34,7 @@ import type { WorkflowTurnCompletion } from "@/v4/workflowTurnCompletion.js";
  * 字节数 / 出处 / 看板 spec / 交付物旗子，并给交付物的框挂预览。没有会话上下文的宿主（静态渲染、
  * 回放）画的是只有字形的冷态卡——同一张卡，少一层。
  */
-export function ConversationWorkflowCompletion({
+export const ConversationWorkflowCompletion = memo(function ConversationWorkflowCompletion({
   completion,
   context,
   turnKey,
@@ -44,7 +45,12 @@ export function ConversationWorkflowCompletion({
 }) {
   const hasConversation = useHasV4Conversation();
   const sessionId = context.sessionId ?? undefined;
-  const { summary } = completion;
+  // 按 runId 精确订阅该条完成卡对应的投影摘要，避免其他 run 进度触发完成卡重绘（Spec 001 AC-006）。
+  const liveSummary = useWorkflowRunSummaryByRunId(
+    context.projectionStore ?? null,
+    completion.runId,
+  );
+  const summary = liveSummary ?? completion.summary;
   const run = summary?.run;
   const candidates = context.workflowSaveCandidatesByRunId?.get(completion.runId);
 
@@ -139,7 +145,7 @@ export function ConversationWorkflowCompletion({
       )}
     </WorkflowRunSaveSlotsBoundary>
   );
-}
+});
 
 /** 把两个槽位并进卡的公共 props；缺席的槽位不写键（exactOptionalPropertyTypes）。 */
 function withSaveSlots<T extends object>(shared: T, slots: WorkflowRunSaveSlots | null): T {

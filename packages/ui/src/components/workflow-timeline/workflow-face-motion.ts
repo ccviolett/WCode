@@ -26,14 +26,99 @@ const SPECIAL: Record<FaceState, readonly EyeExpression[]> = {
   sad: [],
 };
 
-/** 一张脸只有一个待执行计时器；DOM 动作不触发整个工作流的 React 重渲染。 */
-export function startFaceMotion(face: SVGSVGElement, state: FaceState): () => void {
-  const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+/**
+ * 瓦片脸动作的模块级共享观察器（Spec 001 AC-008）：
+ * 根因：每张 `WorkflowAgentFace` 各自创建 `IntersectionObserver` 并向 `document` / `matchMedia`
+ * 注册监听器，在 100 并发下会产生 500+ 个观察器与上千个全局监听。
+ * 改为全局单例 IO + 单例 `visibilitychange` / `prefers-reduced-motion` 监听分发，
+ * 并在所有脸卸载后自动摘除全局监听器，避免内存与事件分发开销。
+ */
+const faceVisibilityHandlers = new WeakMap<Element, (visible: boolean) => void>();
+let sharedFaceObserver: IntersectionObserver | null | undefined;
+
+function getSharedFaceObserver(): IntersectionObserver | null {
+  if (sharedFaceObserver !== undefined) return sharedFaceObserver;
+  if (typeof IntersectionObserver === "undefined") {
+    sharedFaceObserver = null;
+    return null;
+  }
+  sharedFaceObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      faceVisibilityHandlers.get(entry.target)?.(entry.isIntersecting);
+    }
+  });
+  return sharedFaceObserver;
+}
+
+function observeFaceVisibility(
+  element: Element,
+  onVisibilityChange: (visible: boolean) => void,
+): () => void {
+  const observer = getSharedFaceObserver();
+  if (!observer) return () => {};
+  faceVisibilityHandlers.set(element, onVisibilityChange);
+  observer.observe(element);
+  return () => {
+    faceVisibilityHandlers.delete(element);
+    observer.unobserve(element);
+  };
+}
+
+const environmentListeners = new Set<() => void>();
+let sharedReducedMotionMedia: MediaQueryList | null = null;
+let environmentListenersAttached = false;
+
+function handleSharedEnvironmentChange(): void {
+  for (const listener of environmentListeners) {
+    listener();
+  }
+}
+
+function isReducedMotionPreferred(): boolean {
+  if (sharedReducedMotionMedia !== null) return sharedReducedMotionMedia.matches;
+  return (
+    typeof window !== "undefined" &&
+    (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false)
+  );
+}
+
+function subscribeFaceEnvironment(listener: () => void): () => void {
+  environmentListeners.add(listener);
+  if (!environmentListenersAttached) {
+    environmentListenersAttached = true;
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleSharedEnvironmentChange);
+    }
+    if (typeof window !== "undefined") {
+      sharedReducedMotionMedia = window.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
+      sharedReducedMotionMedia?.addEventListener?.("change", handleSharedEnvironmentChange);
+    }
+  }
+  return () => {
+    environmentListeners.delete(listener);
+    if (environmentListeners.size === 0 && environmentListenersAttached) {
+      environmentListenersAttached = false;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleSharedEnvironmentChange);
+      }
+      sharedReducedMotionMedia?.removeEventListener?.("change", handleSharedEnvironmentChange);
+      sharedReducedMotionMedia = null;
+    }
+  };
+}
+
+/** 一张脸只有一个待执行计时器；仅在表情实际切换时通知组件按需渲染对应眼型 `<g>`。 */
+export function startFaceMotion(
+  face: SVGSVGElement,
+  state: FaceState,
+  onExpressionChange?: (expression: EyeExpression) => void,
+): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let visible = true;
   let rounds = 0;
   let lookingLeft = false;
   let previous: EyeExpression | undefined;
+  let currentExpression: EyeExpression = BASE_EXPRESSION[state];
   const random = (min: number, max: number) => min + Math.random() * (max - min);
   const later = (delay: number, action: () => void) => {
     timer = setTimeout(action, delay);
@@ -41,8 +126,15 @@ export function startFaceMotion(face: SVGSVGElement, state: FaceState): () => vo
   const motion = (value: string) => {
     face.dataset.motion = value;
   };
-  const base = () => {
-    face.dataset.expression = BASE_EXPRESSION[state];
+  const setExpression = (expression: EyeExpression, notify = true) => {
+    face.dataset.expression = expression;
+    if (expression !== currentExpression) {
+      currentExpression = expression;
+      if (notify) onExpressionChange?.(expression);
+    }
+  };
+  const base = (notify = true) => {
+    setExpression(BASE_EXPRESSION[state], notify);
     motion("idle");
     face.style.setProperty("--wf-face-x", "0px");
     face.style.setProperty("--wf-face-y", state === "sad" ? "0.3px" : "0px");
@@ -64,7 +156,7 @@ export function startFaceMotion(face: SVGSVGElement, state: FaceState): () => vo
   const morph = (expression: EyeExpression, next: () => void) => {
     motion("morph");
     later(80, () => {
-      face.dataset.expression = expression;
+      setExpression(expression);
       later(100, () => {
         motion("idle");
         next();
@@ -131,7 +223,7 @@ export function startFaceMotion(face: SVGSVGElement, state: FaceState): () => vo
       face.style.setProperty("--wf-face-hops", String(hops));
       motion("hop");
       later(hops * 240, () => {
-        face.dataset.expression = "pill";
+        setExpression("pill");
         motion("idle");
         later(250, () => {
           const duration = random(260, 320);
@@ -139,7 +231,7 @@ export function startFaceMotion(face: SVGSVGElement, state: FaceState): () => vo
           face.style.setProperty("--wf-face-blink-time", `${duration}ms`);
           motion("blink");
           later(duration, () => {
-            face.dataset.expression = "happy";
+            setExpression("happy");
             pause();
           });
         });
@@ -159,27 +251,23 @@ export function startFaceMotion(face: SVGSVGElement, state: FaceState): () => vo
     rounds = 0;
     lookingLeft = false;
     base();
-    if (!document.hidden && !media?.matches && visible) later(random(1200, 2800), cycle);
+    if (!document.hidden && !isReducedMotionPreferred() && visible) {
+      later(random(1200, 2800), cycle);
+    }
   };
-  const observer =
-    typeof IntersectionObserver === "undefined"
-      ? undefined
-      : new IntersectionObserver((entries) => {
-          const next = entries[0]?.isIntersecting ?? true;
-          if (next !== visible) {
-            visible = next;
-            restart();
-          }
-        });
-  observer?.observe(face);
-  document.addEventListener("visibilitychange", restart);
-  media?.addEventListener?.("change", restart);
+  const stopObservingVisibility = observeFaceVisibility(face, (nextVisible) => {
+    if (nextVisible !== visible) {
+      visible = nextVisible;
+      restart();
+    }
+  });
+  const unsubscribeEnvironment = subscribeFaceEnvironment(restart);
   restart();
   return () => {
     clearTimeout(timer);
-    observer?.disconnect();
-    document.removeEventListener("visibilitychange", restart);
-    media?.removeEventListener?.("change", restart);
-    base();
+    stopObservingVisibility();
+    unsubscribeEnvironment();
+    // 清理阶段不触发 React setState，仅复原 DOM 属性。
+    base(false);
   };
 }

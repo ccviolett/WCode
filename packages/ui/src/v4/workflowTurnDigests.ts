@@ -62,6 +62,10 @@ interface WorkflowTurnDigestSource {
 interface WorkflowTurnDigestJoin {
   byToolCallId?: ReadonlyMap<string, WorkflowRunCardSummary>;
   byRunId?: ReadonlyMap<string, WorkflowRunCardSummary>;
+  /** 仅含 toolCallId → runId 稳定绑定，供轮级 memo 脱离高频 summary 变化（AC-006）。 */
+  runIdByToolCallId?: ReadonlyMap<string, string>;
+  /** 仅含 ResumeWorkflowRun 的 runId → 原始发起行 toolCallId，用于查静态图（AC-006）。 */
+  originToolCallIdByRunId?: ReadonlyMap<string, string>;
   graphByToolCallId?: ReadonlyMap<string, WorkflowCausalityGraphData>;
   /** runId → 最新补全的有效脚本图（`buildWorkflowFillGraphByRunId`）：补全之后卡取它，不取发起行的。 */
   fillGraphByRunId?: ReadonlyMap<string, WorkflowFillGraph>;
@@ -111,17 +115,18 @@ export function resolveWorkflowTurnDigests(
   for (const row of unit.assistantWorkRows) {
     if (row.kind !== "toolCall") continue;
     const created = join.byToolCallId?.get(row.toolCallId);
-    if (created !== undefined) {
-      if (seen.has(created.runId)) continue;
-      seen.add(created.runId);
+    const createdRunId = join.runIdByToolCallId?.get(row.toolCallId) ?? created?.runId;
+    if (createdRunId !== undefined) {
+      if (seen.has(createdRunId)) continue;
+      seen.add(createdRunId);
       digests.push({
-        graph: graphOf(row.toolCallId, created.runId),
-        ...(join.fillGraphByRunId?.get(created.runId) === undefined
+        graph: graphOf(row.toolCallId, createdRunId),
+        ...(join.fillGraphByRunId?.get(createdRunId) === undefined
           ? {}
-          : { holeLabels: join.fillGraphByRunId.get(created.runId)!.holeLabels }),
+          : { holeLabels: join.fillGraphByRunId.get(createdRunId)!.holeLabels }),
         key: `${row.rowId}:${row.toolCallId}`,
         name: readWorkflowName(row.input),
-        runId: created.runId,
+        runId: createdRunId,
         summary: created,
         toolCallId: row.toolCallId,
       });
@@ -132,9 +137,10 @@ export function resolveWorkflowTurnDigests(
     if (seen.has(runId)) continue;
     seen.add(runId);
     const resumed = join.byRunId?.get(runId);
+    const originToolCallId = join.originToolCallIdByRunId?.get(runId) ?? resumed?.toolCallId;
     digests.push({
       // 发起行 id 只有联接到投影才知道；不在投影里的 resume 卡没有图可找。
-      graph: graphOf(resumed?.toolCallId, runId),
+      graph: graphOf(originToolCallId, runId),
       ...(join.fillGraphByRunId?.get(runId) === undefined
         ? {}
         : { holeLabels: join.fillGraphByRunId.get(runId)!.holeLabels }),

@@ -13,6 +13,8 @@ import {
   createSessionId,
   createToolCallId,
   createTraceId,
+  type ContextSourcePort,
+  type ContextSourceSnapshot,
   CREATE_WORKFLOW_TOOL_NAME,
   ESCALATE_TOOL_NAME,
   EVAL_WORKFLOW_SNIPPET_TOOL_NAME,
@@ -25,6 +27,8 @@ import {
   type ModelSelection,
   type PermissionBrokerRequest,
   SessionEventType,
+  type SkillLoadOutcome,
+  type SkillPort,
   SUBMIT_RESULT_TOOL_NAME,
   type SessionEvent,
   type SessionEventStorePort,
@@ -34,8 +38,12 @@ import {
   type WorkflowSubmitPort,
 } from "@wcode/contracts";
 import {
+  createCachedWorkflowContextSourcePort,
+  createCachedWorkflowSkillPort,
   createScriptWorkflowAgentRuntime,
+  createSharedWorkflowChildWorkspacePorts,
   createWorkflowChildSkillPort,
+  DEFAULT_WORKFLOW_CONTEXT_CACHE_TTL_MS,
   type ScriptWorkflowAgentRuntimeDeps,
 } from "../src/app/script-workflow-child-runtime.js";
 import { createProtocolBrowserControlBroker } from "../src/wcode-protocol/browser-control-broker.js";
@@ -1263,5 +1271,279 @@ describe("script workflow child runtime — 子代理的技能清单", () => {
     const deps = skillDeps({ pluginSkillRoots: [] });
     (deps.configResult.config.features as { skill: boolean }).skill = false;
     expect(createWorkflowChildSkillPort(deps)).toBeUndefined();
+  });
+});
+
+describe("script workflow child runtime — 父会话/cwd 共享只读上下文与技能快照（AC-005）", () => {
+  let tempRoot: string;
+
+  beforeEach(async () => {
+    tempRoot = await mkdtemp(join(tmpdir(), "wcode-actor-shared-ctx-"));
+  });
+
+  afterEach(async () => {
+    await rm(tempRoot, { force: true, recursive: true });
+  });
+
+  function makeProbingPorts(clock: () => number) {
+    let contextProbes = 0;
+    let skillScans = 0;
+    const baseContextSourcePort: ContextSourcePort = {
+      async resolveContextSources(request) {
+        contextProbes += 1;
+        // 模拟真实 git 子进程探测延迟，放大并发窗口以便检验 single-flight 去重。
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        const agentsPath = join(request.workingDirectory, "AGENTS.md");
+        const snapshot: ContextSourceSnapshot = {
+          workingDirectory: request.workingDirectory,
+          envInfo: {
+            workingDirectory: request.workingDirectory,
+            platform: "darwin",
+            osVersion: "test",
+            currentDate: "2026-12-01",
+            isGitRepository: true,
+            gitBranch: "main",
+            gitStatusLines: ["M src/app.ts"],
+            recentCommits: ["abc1234 initial"],
+          },
+          userInstructions: {
+            filePath: agentsPath,
+            fileName: "AGENTS.md",
+            content: "Follow AGENTS.md",
+            bytesRead: 16,
+            sizeBytes: 16,
+            truncated: false,
+            sources: [
+              {
+                scope: "workspace",
+                filePath: agentsPath,
+                fileName: "AGENTS.md",
+                content: "Follow AGENTS.md",
+                bytesRead: 16,
+                sizeBytes: 16,
+                truncated: false,
+              },
+            ],
+          },
+          diagnostics: [],
+        };
+        return snapshot;
+      },
+      async resolveEnvironment(request) {
+        return {
+          workingDirectory: request.workingDirectory,
+          platform: "darwin",
+          osVersion: "test",
+          currentDate: "2026-12-01",
+        };
+      },
+      async resolveGitContext() {
+        return { isGitRepository: true, gitBranch: "main" };
+      },
+    };
+    const baseSkillPort: SkillPort = {
+      async discoverSkills() {
+        skillScans += 1;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        const skillDir = join(tempRoot, "skills", "shared-skill");
+        const outcome: SkillLoadOutcome = {
+          skills: [
+            {
+              name: "shared-skill",
+              description: "Shared test skill",
+              path: join(skillDir, "SKILL.md"),
+              directory: skillDir,
+              rootPath: join(tempRoot, "skills"),
+              scope: "project",
+              source: "project",
+              safeToAutoLoad: true,
+              frontmatterKeys: ["name", "description"],
+            },
+          ],
+          diagnostics: [],
+          totalDiscovered: 1,
+        };
+        return outcome;
+      },
+      async loadSkill() {
+        return { content: "body", skill: { name: "shared-skill" } } as never;
+      },
+    };
+    const cacheOptions = { now: clock, ttlMs: DEFAULT_WORKFLOW_CONTEXT_CACHE_TTL_MS };
+    const shared = {
+      contextSourcePort: createCachedWorkflowContextSourcePort(baseContextSourcePort, cacheOptions),
+      skillPort: createCachedWorkflowSkillPort(baseSkillPort, cacheOptions),
+    };
+    return {
+      getContextProbes: () => contextProbes,
+      getSkillScans: () => skillScans,
+      baseContextSourcePort,
+      baseSkillPort,
+      shared,
+    };
+  }
+
+  it("20 个并发 workflow_child actor 共享同一父会话 + cwd，TTL 窗口内只触发 1 次上下文探测与 1 次技能扫描，且不改变 workflowActor 提示语义", async () => {
+    let now = 1_000;
+    const { shared, getContextProbes, getSkillScans } = makeProbingPorts(() => now);
+    const parentSessionId = createSessionId("dwf-shared-parent");
+    const parentStore = createInMemorySessionEventStore();
+    const sessionStore = await createSqliteSessionStore({ dbPath: ":memory:" });
+    const capturedRequests: string[] = [];
+    const modelFactory = createTestModelFactoryFromAdapter({
+      async generateText(request) {
+        capturedRequests.push(JSON.stringify(request));
+        return {
+          finishReason: "stop",
+          providerMetadata: undefined,
+          text: "actor ok",
+          usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 },
+        } as unknown as ModelResult;
+      },
+    });
+    const parentRuntime = createTestAgentRuntime(
+      parentSessionId,
+      { workingDirectory: tempRoot },
+      { eventStore: parentStore, fileSystemPort: createNodeFileSystemAdapter(), modelFactory },
+    );
+
+    const deps: ScriptWorkflowAgentRuntimeDeps = {
+      agentTelemetry: createModelTelemetry().agentExecution,
+      appOptions: { env: process.env },
+      appVersion: "0.0.0-test",
+      configResult: {
+        config: {
+          features: { skill: true },
+          modelStream: { idleTimeoutMs: 0 },
+          network: {},
+          skillOverrides: {},
+          skills: { enabled: true, roots: [] },
+        },
+      },
+      contextSourcePort: shared.contextSourcePort,
+      fileSystemPort: createNodeFileSystemAdapter(),
+      imageProcessorPort: {},
+      logger: undefined,
+      modelFactory,
+      permissionService: new PermissionService(defaultPermissionConfig),
+      runtime: parentRuntime,
+      runtimeConfig: { workingDirectory: tempRoot },
+      sessionId: parentSessionId,
+      sessionStore,
+      skillPort: shared.skillPort,
+      storageRoot: tempRoot,
+      workingDirectory: tempRoot,
+    } as unknown as ScriptWorkflowAgentRuntimeDeps;
+
+    const actors = await Promise.all(
+      Array.from({ length: 20 }, (_, index) =>
+        createScriptWorkflowAgentRuntime({
+          childSessionId: createSessionId(`dwf-concurrent-actor-${index}`),
+          configOverrides: { workflowActor: { name: "worker", persona: "You audit code." } },
+          deps,
+          request: { opts: {} } as never,
+          traceContext: createRootTraceContext({ sessionId: parentSessionId }),
+        }),
+      ),
+    );
+
+    // 20 个并发子代理同时执行首轮 turn，触发上下文与技能初始化。
+    await Promise.all(actors.map((actor, index) => actor.executeTurn(`task-${index}`)));
+
+    expect(getContextProbes()).toBe(1);
+    expect(getSkillScans()).toBe(1);
+    expect(capturedRequests).toHaveLength(20);
+    // 保持 workflowActor 提示语义不变（不切换为 subagentContext，且共享的 AGENTS.md / 技能与 persona 均到达全部 20 个子代理）。
+    for (const actor of actors) {
+      const config = (actor as unknown as { config: Record<string, unknown> }).config;
+      expect(config.workflowActor).toEqual({ name: "worker", persona: "You audit code." });
+      expect(config.subagentContext).not.toBe(true);
+    }
+    for (const serialized of capturedRequests) {
+      expect(serialized).toContain("Follow AGENTS.md");
+      expect(serialized).toContain("You audit code.");
+      expect(serialized).toContain("shared-skill");
+    }
+
+    // 超过 30s TTL 后再起新 actor，应触发 1 次新鲜探测。
+    now += DEFAULT_WORKFLOW_CONTEXT_CACHE_TTL_MS + 1;
+    const afterTtlActor = await createScriptWorkflowAgentRuntime({
+      childSessionId: createSessionId("dwf-after-ttl-actor"),
+      deps,
+      request: { opts: {} } as never,
+      traceContext: createRootTraceContext({ sessionId: parentSessionId }),
+    });
+    await afterTtlActor.executeTurn("after-ttl");
+    expect(getContextProbes()).toBe(2);
+    expect(getSkillScans()).toBe(2);
+  });
+
+  it("缓存包装满足防御性浅克隆隔离、compaction 重读绕过缓存、单 actor 中止不误伤共享探测", async () => {
+    let now = 5_000;
+    const { baseContextSourcePort, baseSkillPort, getContextProbes } = makeProbingPorts(() => now);
+    const cachedCtx = createCachedWorkflowContextSourcePort(baseContextSourcePort, {
+      now: () => now,
+      ttlMs: 30_000,
+    });
+    const cachedSkills = createCachedWorkflowSkillPort(baseSkillPort, {
+      now: () => now,
+      ttlMs: 30_000,
+    });
+    // 幂等性：重复包装直接返回原对象，不做双层缓存。
+    expect(createCachedWorkflowContextSourcePort(cachedCtx)).toBe(cachedCtx);
+    expect(createCachedWorkflowSkillPort(cachedSkills)).toBe(cachedSkills);
+
+    // 1 个 actor 在共享探测进行中 abort，不得取消同批次其他并发 actor 的探测。
+    const abortedController = new AbortController();
+    const p1 = cachedCtx.resolveContextSources(
+      { workingDirectory: tempRoot },
+      { signal: abortedController.signal },
+    );
+    const p2 = cachedCtx.resolveContextSources({ workingDirectory: tempRoot });
+    abortedController.abort(new Error("actor-1 cancelled"));
+
+    await expect(p1).rejects.toThrow("actor-1 cancelled");
+    const snap2 = await p2;
+    expect(getContextProbes()).toBe(1);
+
+    // 防御性克隆：修改 snap2 不得污染后续调用返回的快照。
+    snap2.envInfo.gitStatusLines?.push("MUTATED");
+    const snap3 = await cachedCtx.resolveContextSources({ workingDirectory: tempRoot });
+    expect(snap3.envInfo.gitStatusLines).toEqual(["M src/app.ts"]);
+    expect(getContextProbes()).toBe(1);
+
+    // compaction 重读（显式传 envInfo）必须绕过缓存直接探测底层。
+    await cachedCtx.resolveContextSources({
+      workingDirectory: tempRoot,
+      envInfo: snap3.envInfo,
+    });
+    expect(getContextProbes()).toBe(2);
+
+    // 技能扫描克隆隔离。
+    const s1 = await cachedSkills.discoverSkills({ workingDirectory: tempRoot });
+    s1.skills.push({} as never);
+    const s2 = await cachedSkills.discoverSkills({ workingDirectory: tempRoot });
+    expect(s2.skills).toHaveLength(1);
+
+    // 验证 createSharedWorkflowChildWorkspacePorts 工厂接线（create-app.ts 生产入口）。
+    const factoryPorts = createSharedWorkflowChildWorkspacePorts({
+      appOptions: { env: process.env },
+      baseContextSourcePort,
+      configResult: {
+        config: {
+          features: { skill: true },
+          skillOverrides: {},
+          skills: { enabled: true, roots: [] },
+        },
+      } as unknown as ScriptWorkflowAgentRuntimeDeps["configResult"],
+      now: () => now,
+      pluginSkillRoots: [],
+      ttlMs: 30_000,
+    });
+    expect(createCachedWorkflowContextSourcePort(factoryPorts.contextSourcePort)).toBe(
+      factoryPorts.contextSourcePort,
+    );
+    expect(factoryPorts.skillPort).toBeDefined();
+    expect(createCachedWorkflowSkillPort(factoryPorts.skillPort!)).toBe(factoryPorts.skillPort);
   });
 });

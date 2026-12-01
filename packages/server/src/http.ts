@@ -54,7 +54,13 @@ import {
   type ServerWebRemoteControlManager,
 } from "./web-remote-control/index.js";
 
-function wrapWebSocket(ws: WebSocket): ISocket {
+// Bugfix(Spec 001 / AC-017)：/ws 发送缓冲缺少背压信号，100 并发慢客户端会导致 ws.bufferedAmount 无界堆积
+// 并引发 wcode-server OOM。设置 1 MiB / 256 KiB 滞回高低水位接线 connectionScope.setTransportFlowState。
+const WS_BACKPRESSURE_HIGH_WATERMARK_BYTES = 1024 * 1024;
+const WS_BACKPRESSURE_LOW_WATERMARK_BYTES = 256 * 1024;
+const WS_BACKPRESSURE_DRAIN_POLL_MS = 50;
+
+function wrapWebSocket(ws: WebSocket, onAfterWrite?: () => void): ISocket {
   const onData = new Emitter<VSBuffer>();
   const onClose = new Emitter<void>();
   const onEnd = new Emitter<void>();
@@ -78,7 +84,8 @@ function wrapWebSocket(ws: WebSocket): ISocket {
     onEnd: onEnd.event,
     write(buffer: VSBuffer) {
       if (ws.readyState === ws.OPEN) {
-        ws.send(buffer.buffer);
+        ws.send(buffer.buffer, onAfterWrite ? () => onAfterWrite() : undefined);
+        onAfterWrite?.();
       }
     },
     end() {
@@ -95,6 +102,8 @@ function wrapWebSocket(ws: WebSocket): ISocket {
 
 const log = (...args: unknown[]) =>
   console.log(formatLogPrefix("wcode-server:http", process.pid), ...args);
+const logWarn = (...args: unknown[]) =>
+  console.warn(formatLogPrefix("wcode-server:http", process.pid), ...args);
 
 function setupChannelServer(
   ws: WebSocket,
@@ -103,11 +112,63 @@ function setupChannelServer(
   workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper,
   resourcePeers?: TopicResourcePeers,
 ) {
-  const socket = wrapWebSocket(ws);
+  let closed = false;
+  let saturated = false;
+  let drainPollTimer: ReturnType<typeof setInterval> | null = null;
+  let flowUpdateChain = Promise.resolve();
+
+  const stopDrainPoll = (): void => {
+    if (drainPollTimer !== null) {
+      clearInterval(drainPollTimer);
+      drainPollTimer = null;
+    }
+  };
+
+  let connectionScope: ReturnType<typeof createWCodeAgentConnectionScope> | undefined;
+  const forwardFlowState = (state: "saturated" | "drained"): Promise<void> => {
+    if (!connectionScope || closed) return Promise.resolve();
+    const targetScope = connectionScope;
+    const update = flowUpdateChain.then(() => {
+      if (closed) return;
+      return targetScope.setTransportFlowState(state);
+    });
+    flowUpdateChain = update.catch((error: unknown) => {
+      logWarn("[ws:backpressure] failed to forward transport flow state", {
+        state,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+    return update;
+  };
+
+  const syncBackpressureState = (): void => {
+    if (closed || !connectionScope) {
+      stopDrainPoll();
+      return;
+    }
+    const bufferedBytes = ws.bufferedAmount;
+    if (!saturated && bufferedBytes >= WS_BACKPRESSURE_HIGH_WATERMARK_BYTES) {
+      saturated = true;
+      if (drainPollTimer === null) {
+        drainPollTimer = setInterval(syncBackpressureState, WS_BACKPRESSURE_DRAIN_POLL_MS);
+        drainPollTimer.unref?.();
+      }
+      void forwardFlowState("saturated");
+      return;
+    }
+    if (saturated && bufferedBytes <= WS_BACKPRESSURE_LOW_WATERMARK_BYTES) {
+      saturated = false;
+      stopDrainPoll();
+      void forwardFlowState("drained");
+    }
+  };
+
+  const socket = wrapWebSocket(ws, syncBackpressureState);
   const protocol = new SocketProtocol(socket);
   const rawServer = new ChannelServer(protocol, "server");
-  // 用日志中间件包装，统一记录所有 RPC 调用
-  const loggedServer = new LoggingChannelServer(rawServer, log);
+  // Bugfix(Spec 001 / AC-017)：LoggingChannelServer 默认仅记录失败与慢 RPC（>= 500ms），
+  // 常规快速 OK 调用不再同步阻塞 stdout（设 WCODE_RPC_LOG_ALL=1 可显式开启全量日志）。
+  const loggedServer = new LoggingChannelServer(rawServer, logWarn);
   const server = workspaceIdentityMapper
     ? new SourceServerWorkspaceIdentityChannelServer(loggedServer, workspaceIdentityMapper)
     : loggedServer;
@@ -117,7 +178,7 @@ function setupChannelServer(
   const peer = reverseClient
     ? resourcePeers?.attach(reverseClient.getChannel(TOPIC_RESOURCE_RELAY_CHANNEL))
     : undefined;
-  const connectionScope = agentService
+  connectionScope = agentService
     ? createWCodeAgentConnectionScope(peer ? peer.wrapAgent(agentService) : agentService, {
         connectionId: `server-ws-${randomUUID()}`,
         clientMode,
@@ -142,9 +203,13 @@ function setupChannelServer(
   }
   services.exposeOnChannelServer(server, overrides);
   socket.onClose(() => {
+    if (closed) return;
+    closed = true;
+    stopDrainPoll();
     peer?.dispose();
     reverseClient?.dispose();
-    void connectionScope?.dispose();
+    const scopeToDispose = connectionScope;
+    void flowUpdateChain.finally(() => scopeToDispose?.dispose());
     rawServer.dispose();
   });
 }

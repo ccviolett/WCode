@@ -17,6 +17,7 @@ import type {
   TurnId,
 } from "@wcode/contracts";
 import {
+  InMemorySessionEventStore,
   SessionEventType,
   createMessageId,
   createPartId,
@@ -135,6 +136,11 @@ interface HostStub {
   resumeOutcome: "resumed" | "notFound";
   projectionTerminations: Array<{ sessionId: string; reasonCode: string }>;
   projectionEvents: Array<{ sessionId: string; event: SessionEvent }>;
+  deletedDetachedChildEvents: Array<{ childSessionId: string; parentSessionId?: string }>;
+  deleteDetachedChildEventsImpl?: (
+    childSessionId: string,
+    parentSessionId?: string,
+  ) => Promise<void> | void;
 }
 
 function makeHost(): HostStub {
@@ -170,6 +176,7 @@ function makeHost(): HostStub {
     resumeOutcome: "notFound",
     projectionTerminations: [],
     projectionEvents: [],
+    deletedDetachedChildEvents: [],
   };
 }
 
@@ -229,6 +236,13 @@ function makeGateway(host: HostStub): ConversationV4Gateway {
           events: host.persistedEvents.get(sessionId) ?? [],
           synthesized: host.synthesizedSessions.has(sessionId),
         },
+      deleteDetachedChildEvents: (childSessionId, parentSessionId) => {
+        host.deletedDetachedChildEvents.push({
+          childSessionId,
+          ...(parentSessionId !== undefined ? { parentSessionId } : {}),
+        });
+        return host.deleteDetachedChildEventsImpl?.(childSessionId, parentSessionId);
+      },
       getSessionConfigSeed: (sessionId) => host.configSeeds.get(sessionId) ?? null,
       getSessionMemoryEnabled: (sessionId) => host.memorySettings?.get(sessionId),
       getConversationFileChanges: async (sessionId, targetRowId, messageIds) => {
@@ -5099,13 +5113,18 @@ describe("detached subagent child publisher 生命周期（session-idle-deactiva
     );
   }
 
-  it("父 record 释放时连带释放没有 record 的 detached child publisher", () => {
+  it("父 record 释放时连带释放没有 record 的 detached child（含懒建态与已订阅态）", async () => {
     const host = makeHost();
     const gateway = makeGateway(host);
     gateway.ingest("session-1", sessionCreated(new EventLog("session-1")));
     const childLog = new EventLog("child-1");
     gateway.ingestDetachedLiveSession("child-1", sessionCreated(childLog), "session-1");
     gateway.ingestDetachedLiveSession("child-1", textDelta(childLog, "x"), "session-1");
+    // AC-013：无订阅者时按需懒建，只登记 detachedLive，不预建 child publisher。
+    expect(gateway.collectMemoryDiagnostics()).toMatchObject({ publishers: 1, detachedLive: 1 });
+
+    // 首次订阅后懒建 publisher，再由父释放连带回收。
+    await gateway.subscribe(subscribeParams({ topic: "conversation/child-1" }));
     expect(gateway.collectMemoryDiagnostics()).toMatchObject({ publishers: 2, detachedLive: 1 });
 
     gateway.disposeSession("session-1");
@@ -5115,9 +5134,12 @@ describe("detached subagent child publisher 生命周期（session-idle-deactiva
       detachedLive: 0,
       detachedTerminal: 0,
     });
+    expect(host.deletedDetachedChildEvents).toEqual([
+      { childSessionId: "child-1", parentSessionId: "session-1" },
+    ]);
   });
 
-  it("child 已有自己的 record 时，父释放不碰它，交给 child 自己的生命周期", () => {
+  it("child 已有自己的 record 时，父释放不碰它，交给 child 自己的生命周期", async () => {
     const host = makeHost();
     const gateway = makeGateway(host);
     gateway.ingest("session-1", sessionCreated(new EventLog("session-1")));
@@ -5125,8 +5147,10 @@ describe("detached subagent child publisher 生命周期（session-idle-deactiva
     gateway.ingestDetachedLiveSession("child-2", sessionCreated(childLog), "session-1");
     host.sessions.add("child-2");
 
+    await gateway.subscribe(subscribeParams({ topic: "conversation/child-2" }));
     gateway.disposeSession("session-1");
     expect(gateway.collectMemoryDiagnostics()).toMatchObject({ publishers: 1, detachedLive: 1 });
+    expect(host.deletedDetachedChildEvents).toEqual([]);
 
     gateway.disposeSession("child-2");
     expect(gateway.collectMemoryDiagnostics()).toMatchObject({ publishers: 0, detachedLive: 0 });
@@ -5141,7 +5165,10 @@ describe("detached subagent child publisher 生命周期（session-idle-deactiva
     gateway.ingestDetachedLiveSession("child-3", textDelta(childLog, "x"), "session-1");
     gateway.ingestDetachedLiveSession("child-3", childTurnComplete(childLog), "session-1");
     const terminalAt = Date.now();
-    expect(gateway.collectMemoryDiagnostics()).toMatchObject({ detachedTerminal: 1 });
+    expect(gateway.collectMemoryDiagnostics()).toMatchObject({
+      publishers: 1,
+      detachedTerminal: 1,
+    });
 
     // grace 内不释放。
     expect(gateway.pruneDetachedChildPublishers(terminalAt + 60_000)).toBe(0);
@@ -5162,6 +5189,9 @@ describe("detached subagent child publisher 生命周期（session-idle-deactiva
       detachedLive: 0,
       detachedTerminal: 0,
     });
+    expect(host.deletedDetachedChildEvents).toEqual([
+      { childSessionId: "child-3", parentSessionId: "session-1" },
+    ]);
     // 父 record 后续释放不受影响（child 映射已摘除）。
     gateway.disposeSession("session-1");
     expect(gateway.collectMemoryDiagnostics()).toMatchObject({ publishers: 0 });
@@ -5184,6 +5214,126 @@ describe("detached subagent child publisher 生命周期（session-idle-deactiva
     );
     expect(gateway.collectMemoryDiagnostics()).toMatchObject({ detachedTerminal: 0 });
     expect(gateway.pruneDetachedChildPublishers(Date.now() + 10 * 60_000)).toBe(0);
+    expect(gateway.collectMemoryDiagnostics()).toMatchObject({ publishers: 0, detachedLive: 1 });
+  });
+
+  it("AC-013 百并发无订阅者 detached child 零 publisher 构造，宽限期后联动回收 InMemorySessionEventStore", async () => {
+    const eventStore = new InMemorySessionEventStore();
+    const host = makeHost();
+    host.deleteDetachedChildEventsImpl = (childId) =>
+      eventStore.deleteSession(childId as SessionId);
+    const gateway = makeGateway(host);
+    gateway.ingest("session-1", sessionCreated(new EventLog("session-1")));
+
+    const childCount = 100;
+    for (let i = 0; i < childCount; i += 1) {
+      const childId = `sess_dwf_actor_${i}`;
+      const log = new EventLog(childId);
+      const events = [
+        sessionCreated(log),
+        log.push(
+          SessionEventType.TurnStarted,
+          { turnNumber: 1, input: `task-${i}` },
+          { turnId: "t1" },
+        ),
+        textDelta(log, `stream-${i}`),
+        childTurnComplete(log),
+      ];
+      for (const evt of events) {
+        await eventStore.append(evt);
+        gateway.ingestDetachedLiveSession(childId, evt, "session-1");
+      }
+    }
+
+    // 100 个无订阅者 child 全程不构造 ConversationTopicPublisher / ProductProjection。
+    expect(gateway.collectMemoryDiagnostics()).toMatchObject({
+      publishers: 1,
+      detachedLive: childCount,
+      detachedTerminal: childCount,
+      rawSeqStates: 1,
+    });
+    expect(eventStore.getStats().sessions).toBe(childCount);
+
+    // 宽限期满后一次性释放登记态与共享 eventStore 中的 100 份子会话日志。
+    expect(gateway.pruneDetachedChildPublishers(Date.now() + 3 * 60_000)).toBe(childCount);
+    expect(gateway.collectMemoryDiagnostics()).toMatchObject({
+      publishers: 1,
+      detachedLive: 0,
+      detachedTerminal: 0,
+    });
+    expect(eventStore.getStats()).toMatchObject({ sessions: 0, events: 0 });
+  });
+
+  it("AC-013 运行中 detached child 懒建水合 + 实时续流 + 退订后停止空转并可再次水合", async () => {
+    const eventStore = new InMemorySessionEventStore();
+    const host = makeHost();
+    const childId = "sess_dwf_lazy_stream";
+    host.loadPersistedEventsImpl = async (sessionId) => {
+      const events = await eventStore.getEvents(sessionId as SessionId);
+      const sourceEventSeq = await eventStore.getLatestSequenceNumber(sessionId as SessionId);
+      return { events, synthesized: false, sourceEventSeq };
+    };
+    const gateway = makeGateway(host);
+    const log = new EventLog(childId);
+    const emitChild = async (evt: SessionEvent) => {
+      await eventStore.append(evt);
+      gateway.ingestDetachedLiveSession(childId, evt, "session-1");
+    };
+
+    await emitChild(sessionCreated(log));
+    await emitChild(
+      log.push(SessionEventType.TurnStarted, { turnNumber: 1, input: "go" }, { turnId: "t1" }),
+    );
+    await emitChild(
+      log.push(
+        SessionEventType.ModelStreaming,
+        { kind: "text_start", delta: "", done: false },
+        { turnId: "t1" },
+      ),
+    );
+    await emitChild(textDelta(log, "part-1 "));
+    expect(gateway.collectMemoryDiagnostics()).toMatchObject({ publishers: 0, detachedLive: 1 });
+
+    // 首次订阅：按需懒建并水合已有内容，不重复叠加。
+    const firstSub = await gateway.subscribe(
+      subscribeParams({ topic: `conversation/${childId}`, connectionId: "conn-lazy-1" }),
+    );
     expect(gateway.collectMemoryDiagnostics()).toMatchObject({ publishers: 1, detachedLive: 1 });
+    expect(firstSub.initialFrame?.payload.kind).toBe("snapshot");
+    if (firstSub.initialFrame?.payload.kind === "snapshot") {
+      expect(
+        firstSub.initialFrame.payload.snapshot.rows.window.find(
+          (row) => row.kind === "assistantText",
+        ),
+      ).toMatchObject({ text: "part-1 " });
+    }
+
+    // 订阅期间的实时事件直接流式下发。
+    await emitChild(textDelta(log, "part-2 "));
+    const flushed = gateway.flushNow(firstSub.ack.subscriptionId);
+    expect(flushed?.payload.kind).toBe("deltas");
+
+    // 退订后子代理继续产出事件：释放闲置 publisher，不再空转投影。
+    gateway.unsubscribe({
+      topic: `conversation/${childId}`,
+      subscriptionId: firstSub.ack.subscriptionId,
+      connectionId: "conn-lazy-1",
+    });
+    await emitChild(textDelta(log, "part-3"));
+    expect(gateway.collectMemoryDiagnostics()).toMatchObject({ publishers: 0, detachedLive: 1 });
+
+    // 再次打开子代理侧栏：从共享 eventStore 重新水合出全部 3 段文本。
+    const secondSub = await gateway.subscribe(
+      subscribeParams({ topic: `conversation/${childId}`, connectionId: "conn-lazy-2" }),
+    );
+    expect(gateway.collectMemoryDiagnostics()).toMatchObject({ publishers: 1, detachedLive: 1 });
+    expect(secondSub.initialFrame?.payload.kind).toBe("snapshot");
+    if (secondSub.initialFrame?.payload.kind === "snapshot") {
+      expect(
+        secondSub.initialFrame.payload.snapshot.rows.window.find(
+          (row) => row.kind === "assistantText",
+        ),
+      ).toMatchObject({ text: "part-1 part-2 part-3" });
+    }
   });
 });

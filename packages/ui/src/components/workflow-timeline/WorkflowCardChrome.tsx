@@ -12,6 +12,10 @@ import {
   workflowRunStopReasonMessageId,
   isWorkflowRunSuperseded,
 } from "@/components/workflow-graph/run-status-presentation.js";
+import {
+  workflowRunWaitingReason,
+  workflowWaitingReasonMessageId,
+} from "@/components/workflow-graph/run-status.js";
 import { useWCodeIntl } from "@/i18n/IntlProvider.js";
 
 /**
@@ -70,7 +74,14 @@ export function WorkflowRunStatus({
    * 在场即为 true 时在原因词之后再加一个词。UI 绝不按 status 推导它——「已停止」并不蕴含可恢复。
    */
   run?:
-    | { status: WorkflowRunState["status"]; stopReason?: unknown; resumable?: unknown }
+    | {
+        status: WorkflowRunState["status"];
+        stopReason?: unknown;
+        resumable?: unknown;
+        nodes?: WorkflowRunState["nodes"];
+        concurrency?: WorkflowRunState["concurrency"];
+        run?: WorkflowRunState;
+      }
     | undefined;
   className?: string;
   testId?: string;
@@ -79,6 +90,18 @@ export function WorkflowRunStatus({
   const effectiveStatus = status ?? run?.status ?? "pending";
   const reason =
     run === undefined ? undefined : readWorkflowRunStopReason({ ...run, status: effectiveStatus });
+  const liveRun =
+    run === undefined
+      ? undefined
+      : Array.isArray(run.nodes)
+        ? {
+            status: effectiveStatus,
+            nodes: run.nodes,
+            ...(run.concurrency === undefined ? {} : { concurrency: run.concurrency }),
+          }
+        : run.run;
+  // Spec 001 UX-002：在存在等待槽位/限流退避节点时，清晰展示等待原因，避免与未开始状态混淆。
+  const waitingReason = workflowRunWaitingReason(liveRun);
   return (
     <span className={cn("flex shrink-0 items-center gap-1.5", className)}>
       <span
@@ -93,6 +116,15 @@ export function WorkflowRunStatus({
       >
         {intl.formatMessage({ id: `chat.toolCall.workflow.run.status.${effectiveStatus}` })}
       </span>
+      {waitingReason ? (
+        <span
+          className="text-ui-sm text-foreground-subtlest"
+          data-testid={testId ? `${testId}-waiting` : undefined}
+          data-workflow-waiting-reason={waitingReason}
+        >
+          · {intl.formatMessage({ id: workflowWaitingReasonMessageId(waitingReason) })}
+        </span>
+      ) : null}
       {reason ? (
         <span
           className="text-ui-sm text-foreground-subtlest"

@@ -1,6 +1,10 @@
 import type { WorkflowRunPendingQuestion, WorkflowRunState } from "@wcode/shared/wcode-protocol-v4";
 import { laneDisplayName } from "@/components/workflow-graph/lane-name.js";
 import { phaseDisplayName } from "@/components/workflow-graph/phase-name.js";
+import {
+  workflowActorWaitingReason,
+  workflowWaitingReasonMessageId,
+} from "@/components/workflow-graph/run-status.js";
 import type { WorkflowCausalityGraphData } from "@/components/workflow-graph/types.js";
 import type {
   TimelinePill,
@@ -86,6 +90,11 @@ export function phasePillRenderers({
   const pillProps = (pill: TimelinePill) => {
     const label = nameOf(pill);
     const openable = onOpenActor !== undefined && pill.slot !== undefined;
+    const waitingReason = workflowActorWaitingReason(run, pill.slot);
+    const waitingLabel =
+      waitingReason === undefined
+        ? undefined
+        : format({ id: workflowWaitingReasonMessageId(waitingReason) });
     // 脚本行同一条打开语法：开整个 run 的脚本 transcript，落到这一站的第一张卡。
     const workspacePhaseId = onOpenWorkspace === undefined ? undefined : pill.workspace?.phaseId;
     const open: WorkflowAgentPillOpen | undefined = openable
@@ -94,6 +103,7 @@ export function phasePillRenderers({
             "data-agent-key": pillKey(pill) ?? "",
             "data-agent-session-id": pill.instance?.sessionId ?? "",
             "data-agent-status": pill.status ?? "pending",
+            ...(waitingReason === undefined ? {} : { "data-agent-waiting": waitingReason }),
           },
           label: format({ id: "chat.toolCall.workflow.timeline.openAgent" }, { name: label }),
           onOpen: () => openActor(pill),
@@ -111,12 +121,15 @@ export function phasePillRenderers({
           }
         : undefined;
     const actorModel = actorModels.get(pillKey(pill) ?? "");
+    const titleLines = [label, waitingLabel, actorModel?.canonical].filter(
+      (line): line is string => line !== undefined && line.length > 0,
+    );
     return {
       avatarIndex: pill.avatarIndex,
       laneClass: pill.laneClass,
       name: label,
       status: pill.status,
-      title: actorModel === undefined ? label : `${label}\n${actorModel.canonical}`,
+      title: titleLines.join("\n"),
       ...(open === undefined ? {} : { open }),
     };
   };
@@ -125,7 +138,12 @@ export function phasePillRenderers({
     const activity = pillActivity(graph, run, pill);
     const key = pillKey(pill);
     const questions = key === undefined ? [] : (questionsByInstance.get(key) ?? []);
+    const waitingReason = workflowActorWaitingReason(run, pill.slot);
     const counts: string[] = [];
+    // Spec 001 UX-002：子代理处于等待槽位 / 限流退避时在行尾明确标注，避免与未开始 pending 混淆。
+    if (waitingReason !== undefined) {
+      counts.push(format({ id: workflowWaitingReasonMessageId(waitingReason) }));
+    }
     if (activity.asks > 0) {
       counts.push(
         format({ id: "chat.toolCall.workflow.graph.card.tasks" }, { count: activity.asks }),

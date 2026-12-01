@@ -2085,9 +2085,19 @@ it.each(["baseline", "upgrade"] as const)(
         );
         expect(rows()).toEqual(before);
       }
+      // 同一 store 实例会命中预编译语句缓存；在升级完成后开一份新视图捕获首次 prepare，
+      // 既验证查询计划命中新索引，又验证二次调用零重复 prepare。
+      const freshHistory = createDwfJournalStore(db) as unknown as {
+        getActivityHistory(
+          parent: string,
+        ): import("@wcode/contracts").DynamicWorkflowActivityHistory;
+      };
       const prepare = vi.spyOn(db, "prepare");
-      const actual = history.getActivityHistory(RUN.parentSessionId!);
+      const actual = freshHistory.getActivityHistory(RUN.parentSessionId!);
       const queries = prepare.mock.calls.map(([sql]) => sql);
+      // 同一视图二次读取命中语句缓存，不再调用 db.prepare。
+      expect(freshHistory.getActivityHistory(RUN.parentSessionId!)).toEqual(expected);
+      expect(prepare.mock.calls).toHaveLength(2);
       prepare.mockRestore();
       expect(actual).toEqual(expected);
       expect(queries).toHaveLength(2);
@@ -2109,3 +2119,274 @@ it.each(["baseline", "upgrade"] as const)(
     }
   },
 );
+
+describe("SQLite dwf journal store — listRunsForSessionReplay（状态感知冷回放）", () => {
+  const PARENT = "ses_replay_parent";
+
+  type ReplayJournal = JournalStorePort & {
+    listRunsForSessionReplay(
+      parentSessionId: string,
+      options?: { maxActiveRuns?: number; maxTerminalRuns?: number },
+    ): DwfRunSessionListItem[];
+  };
+
+  function openReplayJournal(): { db: DatabaseSync; journal: ReplayJournal } {
+    const { db, journal } = openJournalDb();
+    return { db, journal: journal as ReplayJournal };
+  }
+
+  function seedReplayRun(
+    journal: JournalStorePort,
+    input: {
+      runId: string;
+      status: RunRecord["status"];
+      parentSessionId?: string;
+    },
+  ): void {
+    journal.createRun({
+      runId: input.runId,
+      parentSessionId: input.parentSessionId ?? PARENT,
+      caps: CAPS,
+      spentTokens: 0,
+      status: input.status,
+    });
+  }
+
+  it("1 个长运行 run + 10 个后续终态 run：永不淘汰活跃 run，且最旧优先顺序与 live 同构", async () => {
+    const { journal } = openReplayJournal();
+    seedReplayRun(journal, { runId: "run-long-active", status: "running" });
+    for (let index = 1; index <= 10; index += 1) {
+      seedReplayRun(journal, { runId: `run-term-${index}`, status: "completed" });
+    }
+    seedReplayRun(journal, {
+      runId: "run-other-session",
+      parentSessionId: "ses_other",
+      status: "running",
+    });
+
+    const rows = journal.listRunsForSessionReplay(PARENT, {
+      maxActiveRuns: 128,
+      maxTerminalRuns: 8,
+    });
+
+    // 长运行活跃 run 保在最前，紧跟最新 8 条终态（term-3..term-10），按最旧优先输出。
+    expect(rows.map((row) => row.runId)).toEqual([
+      "run-long-active",
+      "run-term-3",
+      "run-term-4",
+      "run-term-5",
+      "run-term-6",
+      "run-term-7",
+      "run-term-8",
+      "run-term-9",
+      "run-term-10",
+    ]);
+  });
+
+  it("20 个并发活跃 run + 10 个终态 run：保留全部 20 个活跃 + 最新 8 个终态，且遵守 maxActiveRuns 上界", () => {
+    const { journal } = openReplayJournal();
+    for (let index = 1; index <= 20; index += 1) {
+      seedReplayRun(journal, {
+        runId: `run-active-${index}`,
+        status: index % 2 === 0 ? "pending" : "running",
+      });
+    }
+    for (let index = 1; index <= 10; index += 1) {
+      seedReplayRun(journal, { runId: `run-done-${index}`, status: "completed" });
+    }
+
+    const full = journal.listRunsForSessionReplay(PARENT);
+    expect(full).toHaveLength(28);
+    expect(full.slice(0, 20).map((row) => row.runId)).toEqual(
+      Array.from({ length: 20 }, (_, i) => `run-active-${i + 1}`),
+    );
+    expect(full.slice(20).map((row) => row.runId)).toEqual(
+      Array.from({ length: 8 }, (_, i) => `run-done-${i + 3}`),
+    );
+
+    const capped = journal.listRunsForSessionReplay(PARENT, {
+      maxActiveRuns: 3,
+      maxTerminalRuns: 2,
+    });
+    expect(capped.map((row) => row.runId)).toEqual([
+      "run-active-18",
+      "run-active-19",
+      "run-active-20",
+      "run-done-9",
+      "run-done-10",
+    ]);
+  });
+
+  it("窄投影 SQL 含 failure_json 且不含 result_json", () => {
+    const { db } = openJournalDb();
+    const prepared: string[] = [];
+    const recordingDb = new Proxy(db, {
+      get(target, property, receiver) {
+        if (property === "prepare") {
+          return (sql: string) => {
+            prepared.push(sql);
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as DatabaseSync;
+    const journal = createDwfJournalStore(recordingDb) as ReplayJournal;
+    seedReplayRun(journal, { runId: "run-1", status: "running" });
+
+    prepared.length = 0;
+    journal.listRunsForSessionReplay(PARENT);
+    const sql = prepared.join("\n");
+    expect(sql).toContain("failure_json");
+    expect(sql).not.toContain("result_json");
+  });
+});
+
+describe("SQLite dwf journal store — 语句缓存、微批量事务与 WAL PRAGMA（AC-014）", () => {
+  type BatchJournal = JournalStorePort & {
+    flushPendingWrites(): void;
+    dispose(): void;
+  };
+
+  it("runSqliteSessionMigrations 配置 PRAGMA synchronous = NORMAL 与 cache_size = -32000", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "wcode-dwf-pragma-"));
+    const dbPath = join(tempRoot, "session.sqlite");
+    const db = new DatabaseSync(dbPath);
+    try {
+      await runSqliteSessionMigrations(db, dbPath);
+      const syncRow = db.prepare("pragma synchronous").get() as { synchronous: number };
+      const cacheRow = db.prepare("pragma cache_size").get() as { cache_size: number };
+      const modeRow = db.prepare("pragma journal_mode").get() as { journal_mode: string };
+      expect(modeRow.journal_mode.toLowerCase()).toBe("wal");
+      // SQLite PRAGMA synchronous: 1 === NORMAL
+      expect(syncRow.synchronous).toBe(1);
+      expect(cacheRow.cache_size).toBe(-32000);
+    } finally {
+      db.close();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("高频进度事件经 10ms 微批量合并提交，且读操作与关键边界写入前立即同步 flush", async () => {
+    const { db, journal: rawJournal } = openJournalDb();
+    const journal = rawJournal as BatchJournal;
+    journal.createRun(RUN);
+    const started = journal.appendEvent(RUN.runId, {
+      type: "run-started",
+      runId: RUN.runId,
+      caps: CAPS,
+    });
+    expect(started.sequence).toBe(0);
+
+    const execSpy = vi.spyOn(db, "exec");
+    // 连续追加 20 条高频进度事件：同步返回严格递增序号，尚未落盘前不会触发 20 次独立事务。
+    const appended: number[] = [];
+    for (let index = 0; index < 20; index += 1) {
+      const event =
+        index % 5 === 0
+          ? {
+              type: "node-waiting" as const,
+              instance: { siteId: "ask#1", ordinal: 1 },
+              reason: "slot" as const,
+            }
+          : index % 5 === 1
+            ? {
+                type: "node-executing" as const,
+                instance: { siteId: "ask#1", ordinal: 1 },
+              }
+            : index % 5 === 2
+              ? {
+                  type: "node-progress" as const,
+                  instance: { siteId: "ask#1", ordinal: 1 },
+                  turns: index,
+                  toolCalls: 0,
+                  tokens: index * 10,
+                }
+              : index % 5 === 3
+                ? {
+                    type: "usage-updated" as const,
+                    spentTokens: index * 10,
+                  }
+                : {
+                    type: "concurrency-changed" as const,
+                    key: "anthropic/haiku",
+                    cap: 4,
+                    previousCap: 2,
+                    reason: "aimd" as const,
+                  };
+      const stored = journal.appendEvent(RUN.runId, event as never);
+      appended.push(stored.sequence);
+    }
+    expect(appended).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+    // 尚未触发任何 BEGIN IMMEDIATE（仍在 10ms 缓冲窗内）。
+    expect(execSpy.mock.calls.filter(([sql]) => sql === "BEGIN IMMEDIATE")).toHaveLength(0);
+
+    // 任意读面必须立刻同步 flush，绝不返回陈旧视图。
+    const listed = journal.listEvents(RUN.runId, { types: "all", reportItems: "all" });
+    expect(listed.map((item) => item.sequence)).toEqual(Array.from({ length: 21 }, (_, i) => i));
+    // 20 条进度事件被合并成恰 1 笔 BEGIN IMMEDIATE 事务。
+    expect(execSpy.mock.calls.filter(([sql]) => sql === "BEGIN IMMEDIATE")).toHaveLength(1);
+
+    // 再缓冲 3 条进度事件，随后写关键边界事件 run-settled：边界写前必须同步 flush，序号严格连续。
+    const p1 = journal.appendEvent(RUN.runId, { type: "usage-updated", spentTokens: 300 });
+    const p2 = journal.appendEvent(RUN.runId, { type: "usage-updated", spentTokens: 400 });
+    const settled = journal.appendEvent(RUN.runId, { type: "run-settled", status: "completed" });
+    expect([p1.sequence, p2.sequence, settled.sequence]).toEqual([21, 22, 23]);
+    expect(
+      journal
+        .listEvents(RUN.runId, { types: "all", reportItems: "all" })
+        .map((item) => item.sequence),
+    ).toEqual(Array.from({ length: 24 }, (_, i) => i));
+
+    execSpy.mockRestore();
+    journal.dispose();
+  });
+
+  it("10ms 定时器自动刷盘：独立连接在批窗结束后可完整读回高频事件，且跨连接冲突不丢事件", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "wcode-dwf-microbatch-"));
+    const dbPath = join(tempRoot, "session.sqlite");
+    const first = await createSqliteSessionStore({ dbPath });
+    const second = await createSqliteSessionStore({ dbPath });
+    try {
+      const j1 = first.workflowJournalStore() as BatchJournal;
+      const j2 = second.workflowJournalStore() as BatchJournal;
+      j1.createRun(RUN);
+      j1.appendEvent(RUN.runId, { type: "run-started", runId: RUN.runId, caps: CAPS });
+
+      // j1 缓冲一条 usage-updated（预计 seq=1），在 10ms 批窗内 j2 并发写入 seq=1。
+      const buffered = j1.appendEvent(RUN.runId, { type: "usage-updated", spentTokens: 10 });
+      expect(buffered.sequence).toBe(1);
+      const competing = j2.appendEvent(RUN.runId, { type: "log", message: "from-other-process" });
+      expect(competing.sequence).toBe(1);
+
+      // 等待超过 10ms 批窗，j1 自动 flush，撞 UNIQUE 后回落到 MAX(sequence)+1（seq=2）且不丢事件。
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const all = j2.listEvents(RUN.runId, { types: "all", reportItems: "all" });
+      expect(all.map((item) => item.sequence)).toEqual([0, 1, 2]);
+      expect(all.map((item) => item.event.type)).toEqual(["run-started", "log", "usage-updated"]);
+    } finally {
+      first.close();
+      second.close();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("高频写入复用预编译 StatementSync，未知 run 仍同步抛错", () => {
+    const { db, journal: rawJournal } = openJournalDb();
+    const journal = rawJournal as BatchJournal;
+    journal.createRun(RUN);
+    const prepareSpy = vi.spyOn(db, "prepare");
+    for (let i = 0; i < 10; i += 1) {
+      journal.updateRunUsage(RUN.runId, i * 10);
+    }
+    // 10 次 updateRunUsage 仅 prepare 1 次 SQL 模板。
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    prepareSpy.mockRestore();
+
+    expect(() =>
+      journal.appendEvent("unknown_run", { type: "usage-updated", spentTokens: 1 }),
+    ).toThrow(/unknown run/);
+    journal.dispose();
+  });
+});

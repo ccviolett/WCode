@@ -55,8 +55,22 @@ function mapIdentityString(value: string, mappings: ReadonlyMap<string, string>)
 }
 
 function mapValue(value: unknown, mappings: ReadonlyMap<string, string>): unknown {
+  if (mappings.size === 0) return value;
   if (typeof value === "string") return mapIdentityString(value, mappings);
-  if (Array.isArray(value)) return value.map((item) => mapValue(item, mappings));
+  if (Array.isArray(value)) {
+    let mapped: unknown[] | null = null;
+    for (let index = 0; index < value.length; index += 1) {
+      const item = value[index];
+      const nextItem = mapValue(item, mappings);
+      if (nextItem !== item && mapped === null) {
+        mapped = value.slice(0, index);
+      }
+      if (mapped !== null) {
+        mapped.push(nextItem);
+      }
+    }
+    return mapped ?? value;
+  }
   if (!value || typeof value !== "object") return value;
   // Bug 原因：Host 旧 mapper 对任意 object 执行 Object.entries，顶层 Uint8Array 会退化成
   // 数字键对象，普通 Date/ArrayBuffer 也会丢失运行时语义。Core seam 只遍历 plain record。
@@ -68,9 +82,19 @@ function mapValue(value: unknown, mappings: ReadonlyMap<string, string>): unknow
   ) {
     return value;
   }
-  return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [key, mapValue(item, mappings)]),
-  );
+  const entries = Object.entries(value);
+  let mappedEntries: [string, unknown][] | null = null;
+  for (let index = 0; index < entries.length; index += 1) {
+    const [key, item] = entries[index]!;
+    const nextItem = mapValue(item, mappings);
+    if (nextItem !== item && mappedEntries === null) {
+      mappedEntries = entries.slice(0, index);
+    }
+    if (mappedEntries !== null) {
+      mappedEntries.push([key, nextItem]);
+    }
+  }
+  return mappedEntries ? Object.fromEntries(mappedEntries) : value;
 }
 
 function isTopicWireCandidate(value: unknown): value is TopicWireFrameCandidate {
@@ -95,7 +119,12 @@ function mapTopicWireEvent(
   createAssembler: () => TopicWireFrameAssembler<unknown>,
 ): Event<unknown> {
   return (listener) => {
-    const assembler = createAssembler();
+    // 仅在存在实质改写映射时懒创建 assembler，避免本地同值场景白建重组状态机。
+    let assembler: TopicWireFrameAssembler<unknown> | null = null;
+    const getAssembler = (): TopicWireFrameAssembler<unknown> => {
+      if (!assembler) assembler = createAssembler();
+      return assembler;
+    };
     const emitFault = (fault: TopicWireAssemblyFault): void => {
       // Bug 原因：旧实现把 fault 对应的原始 fragment 直接透传，base64 内仍包含 canonical
       // identity；跨 route expire 还会把同批已完成帧一起丢掉。candidate boundary 允许缺失
@@ -113,11 +142,17 @@ function mapTopicWireEvent(
       );
     };
     return event((value) => {
+      // Bugfix(Spec 001 / AC-016)：无实质身份改写映射（所有已登记条目均 canonical === stable）时，
+      // 跳过分片重组、Zod 复检、全树深拷贝与重新分片编码，直接零拷贝透传 TopicWireFrame。
+      if (!mapper.hasActiveRemap()) {
+        listener(value);
+        return;
+      }
       if (!isTopicWireCandidate(value)) {
         listener(mapper.mapOutgoing(value));
         return;
       }
-      const assembled = assembler.accept(value);
+      const assembled = getAssembler().accept(value);
       for (const item of assembled) {
         if (item.kind === "fault") {
           emitFault(item.fault);
@@ -164,17 +199,42 @@ function mapTopicWireEvent(
 export class SourceServerWorkspaceIdentityMapper {
   private readonly stableToCanonical = new Map<string, string>();
   private readonly canonicalToStable = new Map<string, string>();
+  private activeRemap = false;
 
   public register(mapping: SourceServerWorkspaceIdentityMapping): void {
-    this.stableToCanonical.set(mapping.stableIdentity, mapping.canonicalIdentity);
-    this.canonicalToStable.set(mapping.canonicalIdentity, mapping.stableIdentity);
+    const previousCanonical = this.stableToCanonical.get(mapping.stableIdentity);
+    if (previousCanonical !== undefined && previousCanonical !== mapping.canonicalIdentity) {
+      this.canonicalToStable.delete(previousCanonical);
+    }
+    const previousStable = this.canonicalToStable.get(mapping.canonicalIdentity);
+    if (previousStable !== undefined && previousStable !== mapping.stableIdentity) {
+      this.stableToCanonical.delete(previousStable);
+    }
+    // Bugfix(Spec 001 / AC-016)：node.ts 会为每个已解析的本地工作区调用 onResolved 注册
+    // stable === canonical 的同值条目。若直接以 map.size > 0 判定，快路径将永不生效。
+    // 同值映射语义恒等，不落入改写表；仅当存在 canonical !== stable 的真实别名时置位 activeRemap。
+    if (mapping.stableIdentity === mapping.canonicalIdentity) {
+      this.stableToCanonical.delete(mapping.stableIdentity);
+      this.canonicalToStable.delete(mapping.canonicalIdentity);
+    } else {
+      this.stableToCanonical.set(mapping.stableIdentity, mapping.canonicalIdentity);
+      this.canonicalToStable.set(mapping.canonicalIdentity, mapping.stableIdentity);
+    }
+    this.activeRemap = this.stableToCanonical.size > 0 || this.canonicalToStable.size > 0;
+  }
+
+  /** 是否存在至少一条 canonical !== stable 的实质身份重映射。 */
+  public hasActiveRemap(): boolean {
+    return this.activeRemap;
   }
 
   public mapIncoming<T>(value: T): T {
+    if (!this.activeRemap) return value;
     return mapValue(value, this.stableToCanonical) as T;
   }
 
   public mapOutgoing<T>(value: T): T {
+    if (!this.activeRemap) return value;
     return mapValue(value, this.canonicalToStable) as T;
   }
 }
@@ -191,17 +251,14 @@ class SourceServerWorkspaceIdentityServerChannel<TContext> implements IServerCha
     args?: unknown,
     cancellationToken?: CancellationToken,
   ): Promise<T> {
-    const result = await this.inner.call<T>(
-      context,
-      command,
-      this.mapper.mapIncoming(args),
-      cancellationToken,
-    );
-    return this.mapper.mapOutgoing(result);
+    const mappedArgs = this.mapper.hasActiveRemap() ? this.mapper.mapIncoming(args) : args;
+    const result = await this.inner.call<T>(context, command, mappedArgs, cancellationToken);
+    return this.mapper.hasActiveRemap() ? this.mapper.mapOutgoing(result) : result;
   }
 
   public listen<T>(context: TContext, event: string, arg?: unknown): Event<T> {
-    const innerEvent = this.inner.listen<unknown>(context, event, this.mapper.mapIncoming(arg));
+    const mappedArg = this.mapper.hasActiveRemap() ? this.mapper.mapIncoming(arg) : arg;
+    const innerEvent = this.inner.listen<unknown>(context, event, mappedArg);
     if (event === "onDynamicConversationFrame") {
       return mapTopicWireEvent(
         innerEvent,
@@ -223,7 +280,9 @@ class SourceServerWorkspaceIdentityServerChannel<TContext> implements IServerCha
         () => new TopicWireFrameAssembler(workspaceConfigTopicFrameSchema),
       ) as Event<T>;
     }
-    return Event.map(innerEvent, (value) => this.mapper.mapOutgoing(value)) as Event<T>;
+    return Event.map(innerEvent, (value) =>
+      this.mapper.hasActiveRemap() ? this.mapper.mapOutgoing(value) : value,
+    ) as Event<T>;
   }
 }
 

@@ -12,8 +12,18 @@ import { workflowRunArtifactSummarySchema } from "./workflow-artifacts.js";
 // 与 subagents 同一个模式：运行态属于 conversation 权威投影，而不是 renderer 的查询缓存。
 // 一条引擎 RunEvent → 一条会话事件 → 这里的键级整体替换，因此不存在「事件 + 另查 RPC」的双时钟。
 export const WORKFLOW_RUNS_LIMITS = {
-  /** 最近若干个 run；超出按最旧淘汰。 */
-  maxRuns: 8,
+  /**
+   * 单会话实时投影内允许保留的活跃 run（`pending` / `running`）上限。
+   *
+   * Bugfix(Spec 001 / AC-001)：原固定 `maxRuns: 8` 会把仍在运行的 run 无条件踢出投影，
+   * 后续进度事件又把被踢掉的 run 复活为 `status: "pending"` 空壳，导致详情页显示「待启动」
+   * 且上游已完成节点丢失。拆分为活跃与终态双预算后，活跃 run 在达到 128 上限前永不被淘汰。
+   */
+  maxActiveRuns: 128,
+  /** 单会话实时投影内保留的最近终态 run（`completed` / `errored` / `stopped`）上限。 */
+  maxTerminalRuns: 8,
+  /** 协议数组总上界（`maxActiveRuns + maxTerminalRuns = 136`）；淘汰按状态感知规则执行。 */
+  maxRuns: 136,
   /**
    * actors 与 nodes **同界**。每个节点都属于某个 actor，所以 nodes 的界已经隐含了 actor
    * 数的量级；把 actors 压得更低（曾是 32）只会让一个平常的 50 路 fan-out 在检视器里
@@ -30,12 +40,12 @@ export const WORKFLOW_RUNS_LIMITS = {
   /**
    * 整个状态键的条目预算：所有 run 的 `nodes.length + actors.length` 之和。
    *
-   * 单条 run 的界乘以 {@link maxRuns} 是 16384 条，按每条约 150 字节算就是 ~2.5 MB ——
-   * 离 16 MiB 的快照上限不远，而快照是要整份序列化的。预算把最坏情形压回 ~1 MB，
-   * 代价是**最旧的终态 run** 会提前离场（它的完整事实仍在 journal 里，详情页照样查得到）。
-   * 归约在超预算时只淘汰终态 run，绝不动在跑的 run，也绝不动事件所属的那条。
+   * Bugfix(Spec 001 / AC-002)：100 并发活跃 run 场景下原 `6_144` 预算会过早触顶。抬升至
+   * `16_384` 并配合 `evictForEntryBudget` 先对最旧终态 run 做摘要化裁剪（清空重明细并标
+   * `truncated: true`）、极端压力下再淘汰最旧终态 run，既保护全部活跃 run，又确保整份
+   * 快照不会触发 `logicalFrameAssemblyMaxBytes`（16 MiB）越界。
    */
-  maxTotalEntries: 6_144,
+  maxTotalEntries: 16_384,
   /**
    * 详情页 Results 区的**展示**预算，刻意远小于引擎的 run 级 report 上限（`REPORT_CAPS.maxItemsPerRun`）：
    * 协议线上的界是展示预算，引擎的界才是契约，两者不必相等。超出这个界的条目仍在

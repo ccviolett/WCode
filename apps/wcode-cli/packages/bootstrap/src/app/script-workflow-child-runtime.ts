@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createNodeContextSourceAdapter } from "@wcode/adapters/context";
 import { createNodeExecutionAdapter } from "@wcode/adapters/exec";
@@ -17,7 +17,12 @@ import {
   type AgentExecutionTelemetryPort,
   type BrowserControlPort,
   type ContextSourcePort,
+  type ContextSourceRequest,
+  type ContextSourceResolveOptions,
+  type ContextSourceSnapshot,
+  type EnvInfo,
   type FileSystemPort,
+  type GitContext,
   type HttpClientPort,
   type ImageProcessorPort,
   type JsonSchema,
@@ -26,6 +31,7 @@ import {
   type ModelRequestAdmission,
   type SessionId,
   type SessionStorePort,
+  type SkillLoadOutcome,
   type SkillPort,
   type SkillRoot,
   type ToolArtifactStorePort,
@@ -38,6 +44,420 @@ import {
 import { collectDisabledPaths } from "../skill-command-overrides.js";
 import { parseProviderQualifiedModelSelection } from "./provider-registry-selection.js";
 import type { WCodeAppOptions } from "./types.js";
+
+/** 父会话 + cwd 共享只读上下文快照的默认 TTL（Spec 001 AC-005）。 */
+export const DEFAULT_WORKFLOW_CONTEXT_CACHE_TTL_MS = 30_000;
+
+const WORKFLOW_CHILD_CACHED_PORT_SYMBOL = Symbol.for("wcode.workflowChildCachedPort");
+
+export interface WorkflowWorkspaceContextCacheOptions {
+  ttlMs?: number;
+  now?: () => number;
+}
+
+interface TtlSingleFlightEntry<T> {
+  capturedAt?: number;
+  value?: T;
+  inFlight?: Promise<T>;
+}
+
+function isTaggedWorkflowCachedPort(port: object | undefined): boolean {
+  return (
+    port !== undefined &&
+    (port as Record<symbol, unknown>)[WORKFLOW_CHILD_CACHED_PORT_SYMBOL] === true
+  );
+}
+
+function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new Error("Operation aborted"),
+    );
+  }
+  return new Promise<T>((resolvePromise, rejectPromise) => {
+    const onAbort = () => {
+      rejectPromise(
+        signal.reason instanceof Error ? signal.reason : new Error("Operation aborted"),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    void promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolvePromise(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        rejectPromise(error);
+      },
+    );
+  });
+}
+
+async function readThroughSingleFlightTtl<T>(
+  cache: Map<string, TtlSingleFlightEntry<T>>,
+  key: string,
+  ttlMs: number,
+  now: () => number,
+  loader: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Operation aborted");
+  }
+  const existing = cache.get(key);
+  if (
+    existing?.value !== undefined &&
+    existing.capturedAt !== undefined &&
+    now() - existing.capturedAt < ttlMs
+  ) {
+    return existing.value;
+  }
+  if (existing?.inFlight !== undefined) {
+    return raceWithAbortSignal(existing.inFlight, signal);
+  }
+  const entry: TtlSingleFlightEntry<T> = existing ?? {};
+  cache.set(key, entry);
+  // 不把单个 actor 的 AbortSignal 传入共享探测：避免取消 1 个子代理误伤同批次其他 99 个并发 actor。
+  const flight = loader().then(
+    (value) => {
+      entry.value = value;
+      entry.capturedAt = now();
+      entry.inFlight = undefined;
+      return value;
+    },
+    (error) => {
+      entry.inFlight = undefined;
+      if (entry.value === undefined) {
+        cache.delete(key);
+      }
+      throw error;
+    },
+  );
+  entry.inFlight = flight;
+  return raceWithAbortSignal(flight, signal);
+}
+
+function cloneContextSourceSnapshot(snapshot: ContextSourceSnapshot): ContextSourceSnapshot {
+  return {
+    ...snapshot,
+    envInfo: cloneEnvInfo(snapshot.envInfo),
+    ...(snapshot.userInstructions
+      ? {
+          userInstructions: {
+            ...snapshot.userInstructions,
+            ...(snapshot.userInstructions.sources
+              ? {
+                  sources: snapshot.userInstructions.sources.map((source) => ({ ...source })),
+                }
+              : {}),
+          },
+        }
+      : {}),
+    ...(snapshot.projectContext
+      ? {
+          projectContext: {
+            ...snapshot.projectContext,
+            ...(snapshot.projectContext.scripts
+              ? { scripts: { ...snapshot.projectContext.scripts } }
+              : {}),
+            ...(snapshot.projectContext.buildFiles
+              ? { buildFiles: [...snapshot.projectContext.buildFiles] }
+              : {}),
+          },
+        }
+      : {}),
+    diagnostics: snapshot.diagnostics.map((diagnostic) => ({ ...diagnostic })),
+  };
+}
+
+function cloneEnvInfo(envInfo: EnvInfo): EnvInfo {
+  return {
+    ...envInfo,
+    ...(envInfo.gitStatusLines ? { gitStatusLines: [...envInfo.gitStatusLines] } : {}),
+    ...(envInfo.recentCommits ? { recentCommits: [...envInfo.recentCommits] } : {}),
+  };
+}
+
+function cloneGitContext(git: GitContext): GitContext {
+  return {
+    ...git,
+    ...(git.gitStatusLines ? { gitStatusLines: [...git.gitStatusLines] } : {}),
+    ...(git.recentCommits ? { recentCommits: [...git.recentCommits] } : {}),
+  };
+}
+
+function cloneSkillLoadOutcome(outcome: SkillLoadOutcome): SkillLoadOutcome {
+  return {
+    skills: outcome.skills.map((skill) => ({ ...skill })),
+    diagnostics: outcome.diagnostics.map((diagnostic) => ({ ...diagnostic })),
+    totalDiscovered: outcome.totalDiscovered,
+  };
+}
+
+function extractGitContextFromEnvInfo(envInfo: EnvInfo): GitContext | undefined {
+  if (envInfo.isGitRepository === undefined) return undefined;
+  return {
+    isGitRepository: envInfo.isGitRepository,
+    ...(envInfo.gitBranch === undefined ? {} : { gitBranch: envInfo.gitBranch }),
+    ...(envInfo.gitMainBranch === undefined ? {} : { gitMainBranch: envInfo.gitMainBranch }),
+    ...(envInfo.gitUser === undefined ? {} : { gitUser: envInfo.gitUser }),
+    ...(envInfo.gitStatus === undefined ? {} : { gitStatus: envInfo.gitStatus }),
+    ...(envInfo.gitStatusLines === undefined
+      ? {}
+      : { gitStatusLines: [...envInfo.gitStatusLines] }),
+    ...(envInfo.recentCommits === undefined ? {} : { recentCommits: [...envInfo.recentCommits] }),
+  };
+}
+
+function contextSourcesRequestKey(request: ContextSourceRequest): string {
+  const instructions = request.userInstructions;
+  const instructionsKey = instructions
+    ? JSON.stringify({
+        workingDirectory: resolve(instructions.workingDirectory),
+        projectRoot: instructions.projectRoot ? resolve(instructions.projectRoot) : undefined,
+        priorityFiles: instructions.priorityFiles,
+        maxBytes: instructions.maxBytes,
+      })
+    : "";
+  return [
+    resolve(request.workingDirectory),
+    request.effectiveShellDisplayName ?? "",
+    request.currentDate ?? "",
+    instructionsKey,
+  ].join("\0");
+}
+
+/**
+ * 为同一父会话 + cwd 下的 workflow_child 子代理包装只读 `ContextSourcePort`：
+ * 在 TTL（默认 30s）与 single-flight 去重窗口内复用 `envInfo` / `gitSnapshot` / `AGENTS.md` /
+ * `projectContext`，将 20~100 并发子代理首轮 `resolveGitSnapshot` 子进程风暴收敛为 1 次探测。
+ */
+export function createCachedWorkflowContextSourcePort(
+  basePort: ContextSourcePort,
+  options: WorkflowWorkspaceContextCacheOptions = {},
+): ContextSourcePort {
+  if (isTaggedWorkflowCachedPort(basePort)) {
+    return basePort;
+  }
+  const ttlMs = options.ttlMs ?? DEFAULT_WORKFLOW_CONTEXT_CACHE_TTL_MS;
+  const now = options.now ?? Date.now;
+  const sourcesCache = new Map<string, TtlSingleFlightEntry<ContextSourceSnapshot>>();
+  const envCache = new Map<string, TtlSingleFlightEntry<EnvInfo>>();
+  const gitCache = new Map<string, TtlSingleFlightEntry<GitContext>>();
+
+  const cached: ContextSourcePort & { [WORKFLOW_CHILD_CACHED_PORT_SYMBOL]: true } = {
+    [WORKFLOW_CHILD_CACHED_PORT_SYMBOL]: true,
+    async resolveContextSources(
+      request: ContextSourceRequest,
+      resolveOptions?: ContextSourceResolveOptions,
+    ): Promise<ContextSourceSnapshot> {
+      // compaction 重读会显式透传已有的 envInfo / projectContext 来强制刷新指令文件，不走初始化快照缓存。
+      if (request.envInfo !== undefined || request.projectContext !== undefined) {
+        return basePort.resolveContextSources(request, resolveOptions);
+      }
+      const key = contextSourcesRequestKey(request);
+      const snapshot = await readThroughSingleFlightTtl(
+        sourcesCache,
+        key,
+        ttlMs,
+        now,
+        async () => {
+          const resolved = await basePort.resolveContextSources(request, { signal: undefined });
+          const git = extractGitContextFromEnvInfo(resolved.envInfo);
+          if (git !== undefined) {
+            gitCache.set(resolve(resolved.workingDirectory), {
+              capturedAt: now(),
+              value: git,
+            });
+          }
+          return resolved;
+        },
+        resolveOptions?.signal,
+      );
+      return cloneContextSourceSnapshot(snapshot);
+    },
+    async resolveEnvironment(request, resolveOptions) {
+      const key = `${resolve(request.workingDirectory)}\0${request.effectiveShellDisplayName ?? ""}`;
+      const envInfo = await readThroughSingleFlightTtl(
+        envCache,
+        key,
+        ttlMs,
+        now,
+        () => basePort.resolveEnvironment(request, { signal: undefined }),
+        resolveOptions?.signal,
+      );
+      return cloneEnvInfo(envInfo);
+    },
+    async resolveGitContext(request, resolveOptions) {
+      const key = resolve(request.workingDirectory);
+      const git = await readThroughSingleFlightTtl(
+        gitCache,
+        key,
+        ttlMs,
+        now,
+        () => basePort.resolveGitContext(request, { signal: undefined }),
+        resolveOptions?.signal,
+      );
+      return cloneGitContext(git);
+    },
+  };
+  return cached;
+}
+
+/**
+ * 为同一父会话 + cwd 下的 workflow_child 子代理包装只读 `SkillPort`：
+ * `discoverSkills` 走 30s TTL + single-flight 去重，避免 20~100 并发 actor 重复扫描技能目录；
+ * `loadSkill` 原样透传底层端口。
+ */
+export function createCachedWorkflowSkillPort(
+  basePort: SkillPort,
+  options: WorkflowWorkspaceContextCacheOptions = {},
+): SkillPort {
+  if (isTaggedWorkflowCachedPort(basePort)) {
+    return basePort;
+  }
+  const ttlMs = options.ttlMs ?? DEFAULT_WORKFLOW_CONTEXT_CACHE_TTL_MS;
+  const now = options.now ?? Date.now;
+  const discoverCache = new Map<string, TtlSingleFlightEntry<SkillLoadOutcome>>();
+
+  const cached: SkillPort & { [WORKFLOW_CHILD_CACHED_PORT_SYMBOL]: true } = {
+    [WORKFLOW_CHILD_CACHED_PORT_SYMBOL]: true,
+    async discoverSkills(request, operationOptions) {
+      const rootsKey = request.roots ? JSON.stringify(request.roots) : "";
+      const key = `${resolve(request.workingDirectory)}\0${rootsKey}`;
+      const outcome = await readThroughSingleFlightTtl(
+        discoverCache,
+        key,
+        ttlMs,
+        now,
+        () => basePort.discoverSkills(request, { signal: undefined }),
+        operationOptions?.signal,
+      );
+      return cloneSkillLoadOutcome(outcome);
+    },
+    loadSkill: (request, operationOptions) => basePort.loadSkill(request, operationOptions),
+    ...(typeof basePort.currentCatalog === "function"
+      ? { currentCatalog: () => basePort.currentCatalog!() }
+      : {}),
+  };
+  return cached;
+}
+
+/**
+ * 构造父会话级共享的只读工作区上下文与技能端口对（Spec 001 AC-005）。
+ * 由 `create-app.ts` 按父会话生命周期构造一次并注入所有 `workflow_child` actor。
+ */
+export function createSharedWorkflowChildWorkspacePorts(
+  input: Pick<
+    ScriptWorkflowAgentRuntimeDeps,
+    "appOptions" | "configResult" | "pluginSkillRoots"
+  > & {
+    baseContextSourcePort?: ContextSourcePort;
+  } & WorkflowWorkspaceContextCacheOptions,
+): { contextSourcePort: ContextSourcePort; skillPort?: SkillPort } {
+  const cacheOptions: WorkflowWorkspaceContextCacheOptions = {
+    ...(input.ttlMs === undefined ? {} : { ttlMs: input.ttlMs }),
+    ...(input.now === undefined ? {} : { now: input.now }),
+  };
+  const rawContextPort =
+    input.baseContextSourcePort ??
+    input.appOptions.contextSourcePort ??
+    createNodeContextSourceAdapter({ env: input.appOptions.env });
+  const rawSkillPort = createWorkflowChildSkillPort(input);
+  return {
+    contextSourcePort: createCachedWorkflowContextSourcePort(rawContextPort, cacheOptions),
+    ...(rawSkillPort
+      ? { skillPort: createCachedWorkflowSkillPort(rawSkillPort, cacheOptions) }
+      : {}),
+  };
+}
+
+interface ParentRuntimeSharedChildPorts {
+  defaultContextSourcePort?: ContextSourcePort;
+  cachedContextByBase: WeakMap<ContextSourcePort, ContextSourcePort>;
+  cachedSkillByBase: WeakMap<SkillPort, SkillPort>;
+  cachedSkillByConfigKey: Map<string, SkillPort>;
+}
+
+const sharedChildPortsByParentRuntime = new WeakMap<AgentRuntime, ParentRuntimeSharedChildPorts>();
+
+function parentSharedChildPorts(runtime: AgentRuntime): ParentRuntimeSharedChildPorts {
+  let entry = sharedChildPortsByParentRuntime.get(runtime);
+  if (!entry) {
+    entry = {
+      cachedContextByBase: new WeakMap(),
+      cachedSkillByBase: new WeakMap(),
+      cachedSkillByConfigKey: new Map(),
+    };
+    sharedChildPortsByParentRuntime.set(runtime, entry);
+  }
+  return entry;
+}
+
+function resolveSharedContextSourcePort(deps: ScriptWorkflowAgentRuntimeDeps): ContextSourcePort {
+  const direct = deps.contextSourcePort ?? deps.appOptions.contextSourcePort;
+  if (isTaggedWorkflowCachedPort(direct)) {
+    return direct!;
+  }
+  const shared = parentSharedChildPorts(deps.runtime);
+  const basePort =
+    direct ??
+    (shared.defaultContextSourcePort ??= createNodeContextSourceAdapter({
+      env: deps.appOptions.env,
+    }));
+  let cached = shared.cachedContextByBase.get(basePort);
+  if (!cached) {
+    cached = createCachedWorkflowContextSourcePort(basePort);
+    shared.cachedContextByBase.set(basePort, cached);
+  }
+  return cached;
+}
+
+function resolveSharedSkillPort(deps: ScriptWorkflowAgentRuntimeDeps): SkillPort | undefined {
+  if (deps.skillPort !== undefined) {
+    if (isTaggedWorkflowCachedPort(deps.skillPort)) {
+      return deps.skillPort;
+    }
+    const shared = parentSharedChildPorts(deps.runtime);
+    let cached = shared.cachedSkillByBase.get(deps.skillPort);
+    if (!cached) {
+      cached = createCachedWorkflowSkillPort(deps.skillPort);
+      shared.cachedSkillByBase.set(deps.skillPort, cached);
+    }
+    return cached;
+  }
+  if (!deps.configResult.config.features.skill || !deps.configResult.config.skills.enabled) {
+    return undefined;
+  }
+  const shared = parentSharedChildPorts(deps.runtime);
+  if (deps.appOptions.skillPort !== undefined) {
+    if (isTaggedWorkflowCachedPort(deps.appOptions.skillPort)) {
+      return deps.appOptions.skillPort;
+    }
+    let cached = shared.cachedSkillByBase.get(deps.appOptions.skillPort);
+    if (!cached) {
+      cached = createCachedWorkflowSkillPort(deps.appOptions.skillPort);
+      shared.cachedSkillByBase.set(deps.appOptions.skillPort, cached);
+    }
+    return cached;
+  }
+  const disabledPaths = collectDisabledPaths(deps.configResult.config.skillOverrides);
+  const configKey = JSON.stringify({
+    roots: deps.configResult.config.skills.roots,
+    pluginSkillRoots: deps.pluginSkillRoots ?? [],
+    disabledPaths,
+  });
+  let cached = shared.cachedSkillByConfigKey.get(configKey);
+  if (!cached) {
+    const rawPort = createWorkflowChildSkillPort(deps);
+    if (!rawPort) return undefined;
+    cached = createCachedWorkflowSkillPort(rawPort);
+    shared.cachedSkillByConfigKey.set(configKey, cached);
+  }
+  return cached;
+}
 
 export interface ScriptWorkflowAgentRuntimeDeps {
   agentTelemetry: AgentExecutionTelemetryPort;
@@ -63,6 +483,8 @@ export interface ScriptWorkflowAgentRuntimeDeps {
   runtimeConfig: AgentRuntimeConfig;
   sessionId: SessionId;
   sessionStore: SessionStorePort;
+  /** 父会话共享的只读缓存技能端口（缺席时由 resolveSharedSkillPort 按父 runtime 复用）。 */
+  skillPort?: SkillPort;
   storageRoot: string;
   workingDirectory: string;
 }
@@ -212,10 +634,7 @@ function createRuntimeDeps(
     agentTelemetryCausationMode: "linked_root",
     appVersion: deps.appVersion,
     artifactStore: deps.artifactStore,
-    contextSourcePort:
-      deps.contextSourcePort ??
-      deps.appOptions.contextSourcePort ??
-      createNodeContextSourceAdapter({ env: deps.appOptions.env }),
+    contextSourcePort: resolveSharedContextSourcePort(deps),
     // 直播通道（照 subagent 同款）：原始子会话事件只**通知**父 runtime 的外部 sink 集，
     // 保留子 sessionId 让协议层按 detached live session 路由；父侧不再 append，
     // 所以共享 store 里每条事件恰好一份。
@@ -272,7 +691,7 @@ function createRuntimeDeps(
     ...deps.runtime.createChildClientPorts(clientPortsContext),
     permissionService: deps.permissionService,
     sessionStore: deps.sessionStore,
-    skillPort: createWorkflowChildSkillPort(deps),
+    skillPort: resolveSharedSkillPort(deps),
     traceContext,
   };
 }

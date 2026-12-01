@@ -1,5 +1,6 @@
 import { stationLampClass } from "@/components/workflow-timeline/WorkflowTimelineLedge.js";
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import type { WorkflowRunState } from "@wcode/shared/wcode-protocol-v4";
 import { WorkflowAgentFace } from "@/components/workflow-timeline/WorkflowAgentFace.js";
 import { cn } from "@/components/lib/utils.js";
@@ -8,6 +9,10 @@ import {
   readWorkflowRunStopReason,
   workflowRunStopReasonMessageId,
 } from "@/components/workflow-graph/run-status-presentation.js";
+import {
+  workflowRunWaitingReason,
+  workflowWaitingReasonMessageId,
+} from "@/components/workflow-graph/run-status.js";
 import { useWorkflowRunJournalSummaries } from "@/hooks/useWorkflowRunJournalSummaries.js";
 import { useWCodeIntl } from "@/i18n/IntlProvider.js";
 import type {
@@ -18,13 +23,20 @@ import { formatTaskRelativeTime } from "@/lib/taskListItemPresentation.js";
 import type { PaneWorkspaceScope } from "@/v4/paneLayoutStore.js";
 import type { SessionLease } from "@/v4/sessionDataLayer.js";
 import { V4PaneConversationProvider, useV4Conversation } from "@/v4/V4ConversationContext.js";
-import { useConversationProjection } from "@/v4/useConversationProjection.js";
+import { useWorkflowRuns } from "@/v4/useConversationProjection.js";
+import { getWorkflowRunsIndex } from "@/v4/workflowRunCardJoin.js";
 import {
   WORKFLOW_RUN_DIRECTORY_LIMIT,
   buildWorkflowRunDirectory,
   workflowRunDirectoryRefreshKey,
   type WorkflowRunDirectoryRow,
 } from "@/v4/workflowRunDirectoryModel.js";
+
+/** 单行目录最多渲染 6 张子代理头像，超出部分折叠为 `+N`（Spec 001 AC-010）。 */
+const MAX_DIRECTORY_ROW_ACTOR_FACES = 6;
+/** 超过该行数时对目录分区启用虚拟列表，避免百并发下一次性挂载上百条目录行。 */
+const DIRECTORY_VIRTUALIZE_THRESHOLD = 16;
+const DIRECTORY_ROW_ESTIMATE_PX = 64;
 
 /**
  * 一条对话的 workflow run 目录。三步形状与 subagent 目录逐字同构：任务列表页脚行 → 这一页 → `workflow-run`
@@ -57,13 +69,13 @@ function buildWorkflowRunDirectoryOpenRequest(
 }
 
 const DirectoryRow = memo(function DirectoryRow({
+  liveRun,
   onOpen,
   row,
-  actors,
 }: {
+  liveRun?: WorkflowRunState;
   onOpen: (row: WorkflowRunDirectoryRow) => void;
   row: WorkflowRunDirectoryRow;
-  actors?: WorkflowRunState["actors"];
 }) {
   const { intl } = useWCodeIntl();
   // 未命名的 run 用与工具卡/任务列表同一个兜底名，绝不把 runId 端到台面上。
@@ -72,6 +84,16 @@ const DirectoryRow = memo(function DirectoryRow({
     id: `chat.toolCall.workflow.run.status.${row.status}`,
   });
   const stopReason = readWorkflowRunStopReason(row);
+  const waitingReason = workflowRunWaitingReason(liveRun);
+  const actors = liveRun?.actors;
+  const visibleActors =
+    actors && actors.length > MAX_DIRECTORY_ROW_ACTOR_FACES
+      ? actors.slice(0, MAX_DIRECTORY_ROW_ACTOR_FACES)
+      : actors;
+  const overflowActorsCount =
+    actors && actors.length > MAX_DIRECTORY_ROW_ACTOR_FACES
+      ? actors.length - MAX_DIRECTORY_ROW_ACTOR_FACES
+      : 0;
 
   return (
     <button
@@ -104,10 +126,18 @@ const DirectoryRow = memo(function DirectoryRow({
               {statusLabel}
             </span>
           ) : null}
+          {waitingReason ? (
+            <span
+              className="shrink-0 text-ui-sm text-foreground-subtlest"
+              data-workflow-waiting-reason={waitingReason}
+            >
+              · {intl.formatMessage({ id: workflowWaitingReasonMessageId(waitingReason) })}
+            </span>
+          ) : null}
         </span>
-        {(row.status === "running" || row.status === "completed") && actors?.length ? (
+        {(row.status === "running" || row.status === "completed") && visibleActors?.length ? (
           <span className="mt-1 flex flex-wrap items-center gap-2">
-            {actors.map((actor) => (
+            {visibleActors.map((actor) => (
               <span key={`${actor.siteId}:${actor.ordinal}`} title={actor.name || actor.siteId}>
                 <WorkflowAgentFace
                   avatarIndex={undefined}
@@ -124,6 +154,14 @@ const DirectoryRow = memo(function DirectoryRow({
                 />
               </span>
             ))}
+            {overflowActorsCount > 0 ? (
+              <span
+                className="font-mono text-ui-xs tabular-nums text-foreground-subtlest"
+                data-testid="workflow-directory-actors-overflow"
+              >
+                +{overflowActorsCount}
+              </span>
+            ) : null}
           </span>
         ) : null}
         {stopReason ? (
@@ -145,22 +183,115 @@ const DirectoryRow = memo(function DirectoryRow({
   );
 });
 
+const VirtualizedDirectoryRows = memo(function VirtualizedDirectoryRows({
+  liveRunsById,
+  onOpen,
+  rows,
+  scrollElement,
+}: {
+  liveRunsById: ReadonlyMap<string, WorkflowRunState>;
+  onOpen: (row: WorkflowRunDirectoryRow) => void;
+  rows: readonly WorkflowRunDirectoryRow[];
+  scrollElement: HTMLDivElement;
+}) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const [scrollMargin, setScrollMargin] = useState(0);
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const measureMargin = () => {
+      const margin = Math.max(
+        0,
+        list.getBoundingClientRect().top -
+          scrollElement.getBoundingClientRect().top +
+          scrollElement.scrollTop,
+      );
+      setScrollMargin((previous) => (Math.abs(previous - margin) < 1 ? previous : margin));
+    };
+    measureMargin();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measureMargin);
+    observer.observe(scrollElement);
+    if (list.parentElement) observer.observe(list.parentElement);
+    return () => observer.disconnect();
+  }, [scrollElement]);
+
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollElement,
+    estimateSize: () => DIRECTORY_ROW_ESTIMATE_PX,
+    overscan: 6,
+    scrollMargin,
+  });
+
+  const virtualItems = virtualizer.getVirtualItems();
+  if (virtualItems.length === 0) {
+    // 兼容零高度容器（如 jsdom 单测）：退回首批可见行，保证目录内容仍可访问。
+    return (
+      <div ref={listRef}>
+        {rows.slice(0, DIRECTORY_VIRTUALIZE_THRESHOLD).map((row) => (
+          <DirectoryRow
+            key={row.runId}
+            row={row}
+            liveRun={liveRunsById.get(row.runId)}
+            onOpen={onOpen}
+          />
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={listRef}
+      style={{
+        height: virtualizer.getTotalSize(),
+        position: "relative",
+        width: "100%",
+      }}
+    >
+      {virtualItems.map((virtualItem) => {
+        const row = rows[virtualItem.index]!;
+        return (
+          <div
+            key={row.runId}
+            ref={virtualizer.measureElement}
+            data-index={virtualItem.index}
+            style={{
+              left: 0,
+              position: "absolute",
+              top: 0,
+              transform: `translateY(${virtualItem.start - virtualizer.options.scrollMargin}px)`,
+              width: "100%",
+            }}
+          >
+            <DirectoryRow row={row} liveRun={liveRunsById.get(row.runId)} onOpen={onOpen} />
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
 function DirectorySection({
-  runs,
+  liveRunsById,
   countTestId,
   emptyLabel,
   emptyTestId,
   onOpen,
   rows,
+  scrollElement,
   section,
   title,
 }: {
-  runs?: readonly WorkflowRunState[];
+  liveRunsById: ReadonlyMap<string, WorkflowRunState>;
   countTestId: string;
   emptyLabel: string;
   emptyTestId: string;
   onOpen: (row: WorkflowRunDirectoryRow) => void;
   rows: readonly WorkflowRunDirectoryRow[];
+  scrollElement: HTMLDivElement | null;
   section: "running" | "ended";
   title: string;
 }) {
@@ -170,14 +301,23 @@ function DirectorySection({
         {title} · <span data-testid={countTestId}>{rows.length}</span>
       </h3>
       {rows.length > 0 ? (
-        rows.map((row) => (
-          <DirectoryRow
-            key={row.runId}
-            row={row}
-            actors={runs?.find((run) => run.runId === row.runId)?.actors}
+        rows.length > DIRECTORY_VIRTUALIZE_THRESHOLD && scrollElement !== null ? (
+          <VirtualizedDirectoryRows
+            liveRunsById={liveRunsById}
             onOpen={onOpen}
+            rows={rows}
+            scrollElement={scrollElement}
           />
-        ))
+        ) : (
+          rows.map((row) => (
+            <DirectoryRow
+              key={row.runId}
+              row={row}
+              liveRun={liveRunsById.get(row.runId)}
+              onOpen={onOpen}
+            />
+          ))
+        )
       ) : (
         <p data-testid={emptyTestId} className="px-3 py-3 text-ui-base text-foreground-subtlest">
           {emptyLabel}
@@ -197,12 +337,17 @@ const WorkflowRunDirectoryContents = memo(function WorkflowRunDirectoryContents(
   const { intl } = useWCodeIntl();
   const { layer } = useV4Conversation();
   const [lease, setLease] = useState<SessionLease | null>(null);
-  const projection = useConversationProjection(lease);
+  const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
   useEffect(() => {
     const nextLease = layer.acquire(tab.parentSessionId);
     setLease(nextLease);
     return () => nextLease.release();
   }, [layer, tab.parentSessionId]);
+  // 仅订阅 workflowRuns（AC-006 / AC-010），避免主对话文本流式输出触发目录侧栏整页重渲染。
+  const liveRuns = useWorkflowRuns(lease?.store ?? null);
+  const liveRunsById = useMemo(() => getWorkflowRunsIndex(liveRuns).byRunId, [liveRuns]);
+  const refreshKey = useMemo(() => workflowRunDirectoryRefreshKey(liveRuns), [liveRuns]);
+
   // pane 是从一条活着的对话里点开的，所以 `live: true` 是实话；`limit` 与任务列表计数共用
   // 同一个常量，两处深度一旦不同就等于两套口径。
   //
@@ -214,19 +359,22 @@ const WorkflowRunDirectoryContents = memo(function WorkflowRunDirectoryContents(
     sessionId: tab.parentSessionId,
     live: true,
     limit: WORKFLOW_RUN_DIRECTORY_LIMIT,
-    refreshKey: workflowRunDirectoryRefreshKey(projection.snapshot?.workflowRuns?.runs),
+    refreshKey,
   });
   const directory = useMemo(() => buildWorkflowRunDirectory(summaries ?? null), [summaries]);
-  const handleOpen = (row: WorkflowRunDirectoryRow) => {
-    onOpenWorkflowRun(buildWorkflowRunDirectoryOpenRequest(tab, row));
-  };
+  const handleOpen = useCallback(
+    (row: WorkflowRunDirectoryRow) => {
+      onOpenWorkflowRun(buildWorkflowRunDirectoryOpenRequest(tab, row));
+    },
+    [onOpenWorkflowRun, tab],
+  );
   // 三种「屏幕上没有行」必须可分辨：列不出来（摘要缺席）／一条都没有／只是某一段空。
   const isUnavailable = summaries === null;
   const isEmpty = !isUnavailable && directory.running.length + directory.ended.length === 0;
 
   return (
     <div className="flex size-full min-h-0 flex-col bg-background">
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 py-3">
+      <div ref={setScrollElement} className="min-h-0 flex-1 overflow-y-auto px-2 py-3">
         {summaries === undefined ? (
           <p
             data-testid="workflow-run-directory-loading"
@@ -254,7 +402,8 @@ const WorkflowRunDirectoryContents = memo(function WorkflowRunDirectoryContents(
           <>
             {directory.running.length > 0 ? (
               <DirectorySection
-                runs={projection.snapshot?.workflowRuns?.runs}
+                liveRunsById={liveRunsById}
+                scrollElement={scrollElement}
                 section="running"
                 title={intl.formatMessage({ id: "workflowDirectory.running" })}
                 rows={directory.running}
@@ -265,7 +414,8 @@ const WorkflowRunDirectoryContents = memo(function WorkflowRunDirectoryContents(
               />
             ) : null}
             <DirectorySection
-              runs={projection.snapshot?.workflowRuns?.runs}
+              liveRunsById={liveRunsById}
+              scrollElement={scrollElement}
               section="ended"
               title={intl.formatMessage({ id: "workflowDirectory.ended" })}
               rows={directory.ended}

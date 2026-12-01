@@ -188,6 +188,65 @@ const TERMINAL_PLAN_STATUSES: ReadonlySet<ToolCallRow["status"]> = new Set([
   "cancelled",
 ]);
 
+/** 后台标签页或非浏览器环境下合批通知的兜底时间窗（毫秒）。 */
+const HIDDEN_NOTIFY_BATCH_MS = 50;
+
+const workflowRunsByIdCache = new WeakMap<
+  readonly NonNullable<ConversationSnapshot["workflowRuns"]>["runs"][number][],
+  ReadonlyMap<string, NonNullable<ConversationSnapshot["workflowRuns"]>["runs"][number]>
+>();
+
+function getWorkflowRunMap(
+  runs: readonly NonNullable<ConversationSnapshot["workflowRuns"]>["runs"][number][],
+): ReadonlyMap<string, NonNullable<ConversationSnapshot["workflowRuns"]>["runs"][number]> {
+  let map = workflowRunsByIdCache.get(runs);
+  if (!map) {
+    const next = new Map<
+      string,
+      NonNullable<ConversationSnapshot["workflowRuns"]>["runs"][number]
+    >();
+    for (const run of runs) next.set(run.runId, run);
+    workflowRunsByIdCache.set(runs, next);
+    map = next;
+  }
+  return map;
+}
+
+/**
+ * 判定 delta 帧是否仅包含高频非紧急工作流进度更新（AC-007）。
+ *
+ * 根因：百并发 DWF 每秒推送数百条 workflowRun.updated 进度帧，逐帧同步通知所有订阅者会放大
+ * React 调度开销。这里仅在整帧全部为已有 run 的非状态跃迁进度更新时返回 true，以便把
+ * 订阅者通知合批到单次 rAF（状态本身仍 100% 同步写入，不延迟 editPresentation / ACK 交接）。
+ */
+function isDeferrableWorkflowRunDeltaFrame(
+  previousSnapshot: ConversationSnapshot,
+  deltas: readonly ConversationDelta[],
+): boolean {
+  if (deltas.length === 0) return false;
+  const previousRuns = previousSnapshot.workflowRuns?.runs;
+  if (!previousRuns || previousRuns.length === 0) return false;
+  const priorRunById = getWorkflowRunMap(previousRuns);
+  for (const delta of deltas) {
+    if (delta.op !== "workflowRun.updated") return false;
+    const priorRun = priorRunById.get(delta.runId);
+    // 新 run 诞生必须即时通知，保证卡片首帧立刻可见。
+    if (!priorRun) return false;
+    // run 状态变更（如 pending → running、终态 completed/errored/stopped 或恢复）即时通知。
+    if (delta.run?.status !== undefined && delta.run.status !== priorRun.status) return false;
+    // 升级问题与留白状态变化需要即时驱动用户交互提示。
+    if (
+      delta.run?.pendingQuestions !== undefined ||
+      delta.run?.holes !== undefined ||
+      delta.cleared?.includes("pendingQuestions") ||
+      delta.cleared?.includes("holes")
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function shouldInvalidatePlanDirectory(frame: ConversationTopicFrame): boolean {
   if (frame.payload.kind === "snapshot") return true;
   return frame.payload.deltas.some((delta) => {
@@ -472,6 +531,10 @@ export class ConversationProjectionStore {
         { status: "hydrated" | "not-enough-queries" }
       > & { directoryRevision: number })
     | null = null;
+  /** 非紧急 workflowRun 进度帧合批通知句柄（仅合并 listeners 通知，不延迟 this.state 更新）。 */
+  private pendingNotifyRaf: number | null = null;
+  private pendingNotifyTimer: ReturnType<typeof setTimeout> | null = null;
+  private notifyScheduled = false;
   private closed = false;
 
   constructor(
@@ -542,7 +605,61 @@ export class ConversationProjectionStore {
     return () => this.modelTransitionListeners.delete(listener);
   }
 
-  private setState(patch: Partial<ConversationStoreState>): void {
+  private cancelScheduledNotify(): void {
+    if (this.pendingNotifyRaf !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this.pendingNotifyRaf);
+      }
+      this.pendingNotifyRaf = null;
+    }
+    if (this.pendingNotifyTimer !== null) {
+      clearTimeout(this.pendingNotifyTimer);
+      this.pendingNotifyTimer = null;
+    }
+    this.notifyScheduled = false;
+  }
+
+  private emitListeners(): void {
+    this.cancelScheduledNotify();
+    for (const listener of this.listeners) listener();
+  }
+
+  /**
+   * 仅合并订阅者通知（Spec 001 AC-007）：
+   * - urgent=true：同步立即派发并取消待执行的合批回调，保证状态切换、编辑态交接、终态结算与关闭零延迟；
+   * - urgent=false：合并到单次 rAF（页面不可见或非浏览器环境退回 50ms 定时器），减少高频 DWF 进度重绘。
+   */
+  private scheduleNotify(urgent: boolean): void {
+    if (urgent) {
+      this.emitListeners();
+      return;
+    }
+    if (this.notifyScheduled) return;
+    this.notifyScheduled = true;
+    const canUseRaf =
+      typeof requestAnimationFrame === "function" &&
+      (typeof document === "undefined" || document.visibilityState !== "hidden");
+    if (canUseRaf) {
+      this.pendingNotifyRaf = requestAnimationFrame(() => {
+        this.pendingNotifyRaf = null;
+        this.notifyScheduled = false;
+        if (this.closed) return;
+        this.emitListeners();
+      });
+      return;
+    }
+    this.pendingNotifyTimer = setTimeout(() => {
+      this.pendingNotifyTimer = null;
+      this.notifyScheduled = false;
+      if (this.closed) return;
+      this.emitListeners();
+    }, HIDDEN_NOTIFY_BATCH_MS);
+  }
+
+  private setState(patch: Partial<ConversationStoreState>, options?: { urgent?: boolean }): void {
+    const previousEditPresentation = this.state.editPresentation;
+    const previousStatus = this.state.status;
+    const previousLifecycle = this.state.lifecycle;
     const next = { ...this.state, ...patch };
     const edit = next.editPresentation;
     if (
@@ -561,7 +678,12 @@ export class ConversationProjectionStore {
       next.editPresentation = null;
     }
     this.state = next;
-    for (const listener of this.listeners) listener();
+    const urgent =
+      options?.urgent !== false ||
+      next.editPresentation !== previousEditPresentation ||
+      next.status !== previousStatus ||
+      next.lifecycle !== previousLifecycle;
+    this.scheduleNotify(urgent);
   }
 
   /**
@@ -974,26 +1096,33 @@ export class ConversationProjectionStore {
           : earliest,
       null,
     );
-    this.setState({
-      snapshot: next,
-      // row.removed 已给出权威裁剪边界，可以同步删掉缓存目录中的旧分支计划；
-      // 完整 query 继续负责补回 wire tail 之外、但仍属于当前分支的早期计划。
-      ...(removedFromRowId === null
-        ? {}
-        : {
-            sessionPlans: this.state.sessionPlans.filter((row) => row.rowId < removedFromRowId),
-          }),
-      ...(shouldInvalidatePlanDirectory(frame)
-        ? { planDirectoryRevision: this.state.planDirectoryRevision + 1 }
-        : {}),
-      // real-user query 增删（row.appended/row.upserted 命中 realUser userInput，
-      // 或 row.removed 截断分支）递增导航目录 revision，使终态缓存失效允许重新探测。
-      ...(shouldInvalidateTurnNavigatorDirectory(frame)
-        ? {
-            turnNavigatorDirectoryRevision: this.state.turnNavigatorDirectoryRevision + 1,
-          }
-        : {}),
-    });
+    const urgentNotify =
+      context.recovery ||
+      context.subscribeMode !== null ||
+      !isDeferrableWorkflowRunDeltaFrame(current, frame.payload.deltas);
+    this.setState(
+      {
+        snapshot: next,
+        // row.removed 已给出权威裁剪边界，可以同步删掉缓存目录中的旧分支计划；
+        // 完整 query 继续负责补回 wire tail 之外、但仍属于当前分支的早期计划。
+        ...(removedFromRowId === null
+          ? {}
+          : {
+              sessionPlans: this.state.sessionPlans.filter((row) => row.rowId < removedFromRowId),
+            }),
+        ...(shouldInvalidatePlanDirectory(frame)
+          ? { planDirectoryRevision: this.state.planDirectoryRevision + 1 }
+          : {}),
+        // real-user query 增删（row.appended/row.upserted 命中 realUser userInput，
+        // 或 row.removed 截断分支）递增导航目录 revision，使终态缓存失效允许重新探测。
+        ...(shouldInvalidateTurnNavigatorDirectory(frame)
+          ? {
+              turnNavigatorDirectoryRevision: this.state.turnNavigatorDirectoryRevision + 1,
+            }
+          : {}),
+      },
+      { urgent: urgentNotify },
+    );
     this.subscriptionHasAppliedBase = true;
     this.reconcileOptimistic(next);
     this.reconcileAcceptedInputProjection(next);
@@ -1703,6 +1832,7 @@ export class ConversationProjectionStore {
       topic: this.topic,
     });
     this.closed = true;
+    this.cancelScheduledNotify();
     this.offSessionLifecycle?.();
     this.offAssemblyFault();
     this.offRuntimeRestart?.();
