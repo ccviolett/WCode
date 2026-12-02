@@ -6,7 +6,7 @@ import {
   normalizeWCodeSourceHeaderValue,
   WCODE_ENV,
   WCODE_SOURCE_HEADERS,
-  WCODE_VERSION,
+  WCODE_UPSTREAM_VERSION,
 } from "@wcode/shared";
 import { getAppConfigDir } from "../paths.js";
 
@@ -67,7 +67,7 @@ export function buildWCodeSourceHeaders(
 ): Record<string, string> {
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
-  const appVersion = normalizePrintableHeaderValue(options.appVersion ?? WCODE_VERSION);
+  const appVersion = normalizePrintableHeaderValue(options.appVersion ?? WCODE_UPSTREAM_VERSION);
   const releaseChannel = normalizePrintableHeaderValue(options.releaseChannel ?? WCODE_ENV);
   const clientLanguage =
     normalizePrintableHeaderValue(options.clientLanguage) ?? resolveClientLanguage();

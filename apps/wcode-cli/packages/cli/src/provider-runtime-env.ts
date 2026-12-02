@@ -12,7 +12,7 @@ import {
   WCODE_PERSONAL_PROVIDER_CONFIG_FILE_ENV,
   type WCodeBuiltinRefreshEvent,
 } from "@wcode/provider-node";
-import { resolveRuntimeWCodeEndpointOrigin, WCODE_VERSION } from "@wcode/shared";
+import { resolveRuntimeWCodeEndpointOrigin, WCODE_UPSTREAM_VERSION } from "@wcode/shared";
 import type { CliEnv } from "./env.js";
 
 export const SEA_WCODE_BUILTIN_PROVIDER_CONFIG_ASSET_KEY = "wcode-provider/wcode-builtin.json";
@@ -74,7 +74,7 @@ export async function prepareCliProviderRuntimeEnv(
     }));
   const personalFilePath =
     explicitPersonal ?? join(dataBaseDir, ".wcode", "v2", PERSONAL_PROVIDER_CONFIG_FILE_NAME);
-  const appVersion = options.appVersion ?? WCODE_VERSION;
+  const appVersion = options.appVersion ?? WCODE_UPSTREAM_VERSION;
   const platform = options.platform ?? resolveWCodeBuiltinClientPlatform();
   const wcodeEndpointOrigin = resolveRuntimeWCodeEndpointOrigin(options.env);
   const cachePaths = resolveWCodeBuiltinCachePaths({

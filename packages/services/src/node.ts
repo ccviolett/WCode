@@ -700,7 +700,7 @@ import {
   ZAI_PROVIDER_ID,
   wcodeAccountAccessSchema,
   wcodeProviderAccountAccessSchema,
-  WCODE_VERSION,
+  WCODE_UPSTREAM_VERSION,
   WCODE_ENV,
   buildRuntimeWCodeApiUrl,
 } from "@wcode/shared";
@@ -1683,7 +1683,7 @@ export function createLocalServices(options: {
     wcodeBuiltinEnvironment: {
       environmentConfigRoot: resolveAppConfigDir(),
       platform: clientConfigPlatform,
-      appVersion: WCODE_VERSION,
+      appVersion: WCODE_UPSTREAM_VERSION,
       resolveEndpointOrigin: resolveCurrentWCodeEndpointOrigin,
       onRefreshResult: (event) => {
         if (event.result === "updated")
@@ -1696,7 +1696,7 @@ export function createLocalServices(options: {
           resolveWcodeJwtToken: () => credentialService.load("wcodejwttoken"),
           endpointOrigin,
           signal,
-          appVersion: WCODE_VERSION,
+          appVersion: WCODE_UPSTREAM_VERSION,
           platform: clientConfigPlatform,
           reuseUrl,
         }),
@@ -3010,7 +3010,7 @@ export function createLocalServices(options: {
         getToken: () => credentialService.load("wcodejwttoken"),
         getDeviceMid: () => options?.agentTelemetry?.getDeviceMid?.(),
         baseUrl: buildRuntimeWCodeApiUrl(process.env, "/"),
-        appVersion: WCODE_VERSION,
+        appVersion: WCODE_UPSTREAM_VERSION,
         onSnapshot: (snapshot) => marketingAssets.accept(snapshot),
       }),
     )
@@ -3108,7 +3108,7 @@ export function createLocalServices(options: {
         resolveWcodeJwtToken: () => credentialService.load("wcodejwttoken"),
         resolveRequestContext: async () => ({
           endpointOrigin: await resolveCurrentWCodeEndpointOrigin(),
-          appVersion: WCODE_VERSION,
+          appVersion: WCODE_UPSTREAM_VERSION,
           platform: `${process.platform}-${process.arch}`,
         }),
       }),

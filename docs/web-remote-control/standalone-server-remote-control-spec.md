@@ -82,12 +82,22 @@ sequenceDiagram
 1. **Endpoint 与覆盖优先级**：
    - 默认 Origin：`resolveRuntimeWCodeEndpointOrigin(process.env)`（结合 `ISettingService.get().wcodeEndpointOrigin`，缺省 `https://zcode.z.ai`）。
    - Relay WS：`resolveWebRemoteControlRelayWsUrl({ endpointOrigin, overrideUrl: process.env.WCODE_WEB_REMOTE_CONTROL_RELAY_WS_URL })`（缺省 `wss://zcode.z.ai/api/v1/remote/ws2`）。
-   - 手机入口页：`process.env.WCODE_WEB_REMOTE_CONTROL_URL?.trim() || buildWCodeEndpointUrls(endpointOrigin, { appVersion: WCODE_VERSION }).remoteUrl`（缺省 `https://zcode.z.ai/remote/v4`）。
-2. **App Payload 判别键映射（`wireCompat.ts`）**：
+   - 手机入口页：`process.env.WCODE_WEB_REMOTE_CONTROL_URL?.trim() || buildWCodeEndpointUrls(endpointOrigin, { appVersion: upstreamAppVersion ?? appVersion }).remoteUrl`（缺省 `https://zcode.z.ai/remote/v4`）。
+2. **上游 `app_version` 对齐边界（`<upstream-semver>-wcode.<N>` 版本方案）**：
+   - 本仓库发行号遵循 `<upstream-semver>-wcode.<N>`（如 `4.0.0-wcode.1`、`4.0.0-wcode.2`；上游升级至 `4.0.1` 或 `4.1.0` 时对应切换为 `4.0.1-wcode.1`、`4.1.0-wcode.1`），避免与官方持续发布的 patch/minor 版本撞号；
+   - 官方 `zcode.z.ai` 边缘网关按 `app_version` 精确查找官方已发布版本目录，传入非官方或带 `-wcode.<N>` 后缀的版本号会返回 `404 Not Found`；且手机端 `/remote/v4` 收到 `bootstrap-response.result.desktopAppVersion` 后会据此校验/回写 URL 的 `app_version`；
+   - 由 `@wcode/shared` 的 `resolveUpstreamWCodeVersion(version)` 与 `WCODE_UPSTREAM_VERSION` 统一剥离 `-wcode.<N>` 派生后缀，还原官方上游基准版本（`4.0.0-wcode.1` → `4.0.0`；开发态 `0.0.0-dev` 返回 `undefined`）；
+   - `ServerWebRemoteControlManager` 在四处官方边界统一使用对齐后的 `upstreamAppVersion`（支持环境变量 `WCODE_WEB_REMOTE_CONTROL_APP_VERSION` 覆盖；设为 `none` 或 `latest` 时省略 `app_version`，让官方网关回落到最新稳定手机页）：
+     - `buildWCodeEndpointUrls`（判定 `/remote/v4`）；
+     - `buildWebRemoteControlExternalQrUrl`（二维码与连接 URL 的 `app_version` 参数；缺失时省略）；
+     - `RelayV2DeviceTransport` 注册元数据 `meta.version`；
+     - `bootstrap-response.result.desktopAppVersion`（缺失时省略，手机端保留原 URL）；
+   - 其余发往官方 `zcode.z.ai` / BigModel / Z.ai 业务网关的接口（套餐余额/领取/预览、客户端配置、内建模型配置 CDN、OAuth 回调、帮助配置、来源请求头与访问令牌）同步使用 `WCODE_UPSTREAM_VERSION`；WCode 自身接口与发行产物（`/api/server-info`、`wcode --version`、GitHub Release、Docker 镜像标签、SSH 远端部署与兼容握手）保留完整 `WCODE_VERSION`。
+3. **App Payload 判别键映射（`wireCompat.ts`）**：
    - 官方 `zcode.z.ai/remote/v4` 使用 `zcode_type`，WCode 内部共享 schema 使用 `wcode_type`（两者同为 10 字节 ASCII）。
    - 入站时若存在 `zcode_type` 且无 `wcode_type`，归一化为 `wcode_type` 交给共享 parser，并记住对端线键为 `"zcode_type"`；若对端发 `wcode_type` 则记住 `"wcode_type"`。
    - 出站时默认使用 `"zcode_type"`（当连接官方源或对端使用 `zcode_type` 时），在最终 JSON 序列化和字节预算计量前完成键名改写。
-3. **远控专用 `ChannelServer` 频道白名单与别名（`bridgeChannelServer.ts`）**：
+4. **远控专用 `ChannelServer` 频道白名单与别名（`bridgeChannelServer.ts`）**：
    - 遵循上游 `WEB_REMOTE_REPLAYABLE_ALLOWED_CHANNELS` fail-closed 白名单；
    - 将已作用域化的 `IWCodeAgentService`、`IWCodeTaskService`、`IWCodeSessionService` 同时注册在原生频道名（`wcode-agent`、`wcode-task`、`wcode-session`）与上游外部契约别名（`zcode-agent`、`zcode-task`、`zcode-session`）；
    - 注册单机版 `IWindowControllerService`（`window-controller`）委托至本机 `IWCodeTaskService` + `IProjectService`，支持 `listTaskList`、`getTaskMeta`、`mutateTask`、归档删除预检/删除、`subscribeControllerV4` / `resyncControllerV4` / `unsubscribeControllerV4` 与 `setProjectDisplayOrder`（手机空操作）；
@@ -117,3 +127,7 @@ sequenceDiagram
    - 验证禁止频道（如 `provider-provisioning-target`、`skill-sync`）对手机端 fail-closed 拒绝；
    - 验证 3 秒断连宽限过期后回收手机 PTY 与 bridge，且重连后补发 `bridge-degraded`。
 4. **工程门禁与构建**：`pnpm typecheck`、`pnpm lint`（含 React Hooks 诊断检查）、`pnpm architecture:check --changed`、`pnpm --filter @wcode/server build`、`pnpm --filter @wcode/web build` 及新增远控集成测试全部通过。
+5. **上游 `app_version` 对齐验收**：
+   - 当 `WCODE_VERSION` 为 `4.0.0-wcode.1` 时，产出的远控二维码 URL 携带 `app_version=4.0.0`、`bootstrap-response.result.desktopAppVersion` 为 `4.0.0`、Relay `meta.version` 为 `4.0.0`，且线上请求 `https://zcode.z.ai/remote/v4?app_version=4.0.0` 返回 `HTTP 200`；
+   - 设置 `WCODE_WEB_REMOTE_CONTROL_APP_VERSION=latest`（或开发态 `0.0.0-dev`）时，二维码 URL 省略 `app_version` 且 `bootstrap-response` 省略 `desktopAppVersion`；
+   - `GET /api/server-info` 与发行产物继续返回完整 `WCODE_VERSION`（`4.0.0-wcode.1`）。

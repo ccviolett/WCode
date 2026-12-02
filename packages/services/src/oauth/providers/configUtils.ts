@@ -1,5 +1,5 @@
 import {
-  WCODE_VERSION,
+  WCODE_UPSTREAM_VERSION,
   buildRuntimeWCodeApiUrl,
   buildRuntimeWCodeEndpointUrls,
 } from "@wcode/shared";
@@ -34,7 +34,7 @@ export function buildWCodeApiUrlFromEnv(env: NodeJS.ProcessEnv, path: string): s
 export function buildDesktopOAuthRedirectUriFromEnv(env: NodeJS.ProcessEnv): string {
   const url = new URL("/app/oauth/login", buildRuntimeWCodeEndpointUrls(env).origin);
   url.searchParams.set("redirect", DESKTOP_OAUTH_CALLBACK_URI);
-  // Website 需要按 App 版本决定是否关闭自动 deep link；缺少版本时必须兼容旧客户端行为。
-  url.searchParams.set("app_version", WCODE_VERSION);
+  // Website 需要按官方上游 App 版本决定是否关闭自动 deep link；剥离 `-wcode.<N>` 派生后缀保持对齐。
+  url.searchParams.set("app_version", WCODE_UPSTREAM_VERSION);
   return url.toString();
 }

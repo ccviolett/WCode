@@ -78,7 +78,7 @@ import {
   isZaiCodingPlanProviderId,
   resolveBigModelApiOrigin,
   resolveZaiBusinessBaseUrl,
-  WCODE_VERSION,
+  WCODE_UPSTREAM_VERSION,
   DEFAULT_WCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
   createDynamicWorkflowClientConfig,
   normalizeDynamicWorkflowMode,
@@ -279,9 +279,10 @@ export class BigModelCodingPlanSubscriptionProvider {
 
   async getManualClaimPlanPreviews(): Promise<ManualClaimPlanPreviewSnapshot> {
     const token = (await this.credentialService.load(WCODE_JWT_TOKEN_KEY))?.trim();
-    // 修复原因：上游套餐接口路径段为 /api/v1/zcode-plan/*，不能随品牌改为 wcode-plan。
+    // 修复原因：上游套餐接口路径段为 /api/v1/zcode-plan/*，不能随品牌改为 wcode-plan；
+    // app_version 需传官方上游基准版本，避免 `-wcode.<N>` 派生后缀被官方网关拒绝。
     const url = new URL(buildRuntimeWCodeApiUrl(process.env, "/api/v1/zcode-plan/billing/preview"));
-    url.searchParams.set("app_version", WCODE_VERSION);
+    url.searchParams.set("app_version", WCODE_UPSTREAM_VERSION);
     url.searchParams.set("platform", resolveClientPlatformKey());
     const payload = await readCodingPlanApiJson<RemoteEnvelope<ManualClaimPlanPreviewPayload>>(
       this.apiClient,
@@ -354,7 +355,7 @@ export class BigModelCodingPlanSubscriptionProvider {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
           ...requestVerificationClaimHeaders(request),
-          "X-WCode-App-Version": WCODE_VERSION,
+          "X-WCode-App-Version": WCODE_UPSTREAM_VERSION,
           "X-Platform": resolveClientPlatformKey(),
         },
         body: JSON.stringify({ plan_id: request.planId }),
@@ -844,7 +845,7 @@ export class BigModelCodingPlanSubscriptionProvider {
       this.credentialService.load(WCODE_JWT_TOKEN_KEY),
     );
     const url = resolveCodingPlanClientConfigUrl(process.env);
-    url.searchParams.set("app_version", WCODE_VERSION);
+    url.searchParams.set("app_version", WCODE_UPSTREAM_VERSION);
     url.searchParams.set("platform", resolveClientPlatformKey());
     const key = JSON.stringify([url.toString(), authorization]);
     // 登录、换号、退出或切换 endpoint 后不能沿用上一上下文的套餐配置。

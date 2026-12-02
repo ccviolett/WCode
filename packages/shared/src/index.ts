@@ -52,7 +52,13 @@ export type {
   LegacyPersistedLocalePreference,
   PersistedSettingsLocaleFields,
 } from "./locale.js";
-export { WCODE_VERSION, WCODE_COMMIT, WCODE_BUILD_TIME } from "./version.js";
+export {
+  WCODE_VERSION,
+  WCODE_UPSTREAM_VERSION,
+  WCODE_COMMIT,
+  WCODE_BUILD_TIME,
+  resolveUpstreamWCodeVersion,
+} from "./version.js";
 export type { HelloMessage, HelloAckMessage } from "./handshake.js";
 export type { ArmsRumEnv, WCodeEnv, WCodeProductFlavor } from "./env.js";
 export type { RemoteAssetInstallMode } from "./remoteAssetInstallMode.js";

@@ -9,6 +9,7 @@ import {
 import {
   WCODE_VERSION,
   buildWebRemoteControlExternalQrUrl,
+  resolveUpstreamWCodeVersion,
   resolveWebRemoteControlRelayWsUrl,
   type WebRemoteControlAuthStateChange,
   type WebRemoteControlContext,
@@ -67,6 +68,25 @@ function mapFailureFromReason(
 }
 
 /**
+ * 修复原因：官方 `zcode.z.ai/remote/v4` 边缘网关按 `app_version` 精确查找官方静态资源目录，
+ * 且手机端收到 `bootstrap-response.result.desktopAppVersion` 后会据此校验/回写 URL；
+ * 若透传本仓库派生版本号（如 `4.0.0-wcode.1`）或超前版本号会直接返回 404 Not Found。
+ * 支持通过 `WCODE_WEB_REMOTE_CONTROL_APP_VERSION` 显式覆盖（`none`/`latest` 表示省略参数、由官方网关回落最新稳定页），
+ * 默认剥离 `-wcode.<N>` 后缀对齐官方基准版本（`4.0.0-wcode.1` -> `4.0.0`）。
+ */
+function resolveRemoteControlUpstreamAppVersion(rawAppVersion: string): string | undefined {
+  const override = process.env["WCODE_WEB_REMOTE_CONTROL_APP_VERSION"]?.trim();
+  if (override) {
+    const normalizedOverride = override.toLowerCase();
+    if (normalizedOverride === "none" || normalizedOverride === "latest") {
+      return undefined;
+    }
+    return override;
+  }
+  return resolveUpstreamWCodeVersion(rawAppVersion);
+}
+
+/**
  * 独立 Server 侧唯一手机远控生命周期所有者：
  * 管理 Relay V2 设备注册、WS2 连接/心跳/退避、账号变更撤销恢复及工作区快照同步。
  */
@@ -75,6 +95,7 @@ export function createServerWebRemoteControlManager(
 ): ServerWebRemoteControlManager {
   const logger = options.logger ?? defaultLogger();
   const appVersion = options.appVersion ?? WCODE_VERSION;
+  const upstreamAppVersion = resolveRemoteControlUpstreamAppVersion(appVersion);
   const deviceName = options.deviceName?.trim() || hostname() || "wcode-server";
   const disconnectGraceMs = options.disconnectGraceMs ?? DEFAULT_DISCONNECT_GRACE_MS;
   const startWaitTimeoutMs = options.startWaitTimeoutMs ?? DEFAULT_START_WAIT_TIMEOUT_MS;
@@ -112,7 +133,7 @@ export function createServerWebRemoteControlManager(
 
   const bridgeController = createRuntimeBridgeController({
     services: options.services,
-    appVersion,
+    appVersion: upstreamAppVersion,
     disconnectGraceMs,
     terminalOwners,
     logger,
@@ -134,7 +155,9 @@ export function createServerWebRemoteControlManager(
       settings?.wcodeEndpointOrigin?.trim() ||
       resolveRuntimeWCodeEndpointOrigin(process.env) ||
       DEFAULT_WCODE_ENDPOINT_ORIGIN;
-    const derived = buildWCodeEndpointUrls(origin, { appVersion });
+    const derived = buildWCodeEndpointUrls(origin, {
+      appVersion: upstreamAppVersion ?? appVersion,
+    });
     return {
       origin: derived.origin,
       relayWsUrl: resolveWebRemoteControlRelayWsUrl({
@@ -348,7 +371,11 @@ export function createServerWebRemoteControlManager(
     const transport = new RelayV2DeviceTransport({
       relayWsUrl: endpoint.relayWsUrl,
       deviceMid,
-      meta: { name: deviceName, platform: osPlatform(), version: appVersion },
+      meta: {
+        name: deviceName,
+        platform: osPlatform(),
+        version: upstreamAppVersion ?? appVersion,
+      },
       defaultWireKey: resolveDefaultWireKey(),
       resolveDeviceSid,
       getToken: async (signal) => {
@@ -382,7 +409,7 @@ export function createServerWebRemoteControlManager(
             deviceSid: detail.deviceSid,
             deviceMid,
             deviceName,
-            appVersion,
+            ...(upstreamAppVersion ? { appVersion: upstreamAppVersion } : {}),
           });
           activeRuntime.qrUrl = url;
           activeRuntime.connectUrl = url;

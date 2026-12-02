@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v3.18.2). Defaults to v<package.json version>."
+        description: "Release tag (e.g. v4.0.0-wcode.1). Defaults to v<package.json version>."
         required: false
         type: string
       publish_docker:
@@ -28,6 +28,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      dist_base_url: ${{ steps.meta.outputs.dist_base_url }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -56,13 +57,20 @@ jobs:
             TAG="v${PKG_VERSION}"
           fi
           VERSION="${TAG#v}"
-          IS_PRE="false"
-          case "$VERSION" in
-            *-*) IS_PRE="true" ;;
-          esac
+          # `<major>.<minor>.<patch>` 与 `<major>.<minor>.<patch>-wcode.<N>` 均为正式稳定版，
+          # 更新 GitHub Latest、releases/latest/download/ 与 GHCR :latest；
+          # 其余预发布后缀（如 -alpha/-beta/-rc/-dev/-wcode.1-rc.1）仍按 prerelease 处理。
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-wcode\.[0-9]+)?$ ]]; then
+            IS_PRE="false"
+            DIST_BASE_URL="https://github.com/${{ github.repository }}/releases/latest/download/"
+          else
+            IS_PRE="true"
+            DIST_BASE_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/"
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "dist_base_url=${DIST_BASE_URL}" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies & build workspace packages
         env:
@@ -74,15 +82,10 @@ jobs:
       - name: Build flat GitHub Release distribution bundle
         shell: bash
         run: |
-          if [ "${{ steps.meta.outputs.is_prerelease }}" = "true" ]; then
-            DIST_BASE_URL="https://github.com/${{ github.repository }}/releases/download/${{ steps.meta.outputs.tag }}/"
-          else
-            DIST_BASE_URL="https://github.com/${{ github.repository }}/releases/latest/download/"
-          fi
           pnpm run build:wcode -- \
             --flat \
             --version "${{ steps.meta.outputs.version }}" \
-            --base-url "${DIST_BASE_URL}"
+            --base-url "${{ steps.meta.outputs.dist_base_url }}"
 
       - name: Run distribution regression tests
         run: node --test scripts/wcode-distribution.test.mjs
@@ -102,10 +105,16 @@ jobs:
           )
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            if [ "$IS_PRE" != "true" ]; then
+              gh release edit "$TAG" --latest
+            fi
           else
             EXTRA_ARGS=()
             if [ "$IS_PRE" = "true" ]; then
               EXTRA_ARGS+=(--prerelease)
+            else
+              # SemVer 上 4.0.0-wcode.1 排序低于 4.0.0，显式传 --latest 确保更新 Latest 与 releases/latest/download/
+              EXTRA_ARGS+=(--latest)
             fi
             gh release create "$TAG" "${ASSETS[@]}" \
               --title "WCode ${TAG}" \
@@ -156,7 +165,7 @@ jobs:
           push: true
           tags: ${{ steps.docker_meta.outputs.tags }}
           build-args: |
-            WCODE_DIST_BASE_URL=https://github.com/${{ github.repository }}/releases/latest/download/
+            WCODE_DIST_BASE_URL=${{ needs.release-tarball.outputs.dist_base_url }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           labels: |

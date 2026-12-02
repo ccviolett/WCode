@@ -2,7 +2,7 @@ import type { ApiClient } from "@wcode/shared";
 import {
   buildRuntimeWCodeEndpointUrls,
   normalizeOfficialGlmModelId,
-  WCODE_VERSION,
+  WCODE_UPSTREAM_VERSION,
 } from "@wcode/shared";
 import { readApiJson } from "../providers/api/apiJson.js";
 
@@ -62,9 +62,9 @@ const inflightBalanceRequests = new WeakMap<
 
 export function buildZaiStartPlanBalanceUrl(): string {
   const url = new URL(ZAI_START_PLAN_BALANCE_URL);
-  // Start Plan balance 接口按真实 app_version 判定能力；
-  // 开发环境也不能固定 3.0.0，否则本地验证会绕过当前 App 版本的后端策略。
-  url.searchParams.set("app_version", WCODE_VERSION);
+  // Start Plan balance 接口按官方上游基准 app_version 判定能力；
+  // 剥离 `-wcode.<N>` 后缀避免官方网关拒绝派生版本，开发环境保留 `0.0.0-dev` 不固定旧版本。
+  url.searchParams.set("app_version", WCODE_UPSTREAM_VERSION);
   return url.toString();
 }
 

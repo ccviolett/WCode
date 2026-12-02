@@ -1,7 +1,8 @@
 {
   "name": "wcode",
-  "version": "4.2.0",
+  "version": "4.0.0-wcode.1",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "imports": {
     "#libreoffice/*": "./scripts/preinstalled-tools/libreoffice/*.mjs",
@@ -132,6 +133,5 @@
       "@extend-ai/react-xlsx@0.16.0": "patches/@extend-ai__react-xlsx@0.16.0.patch",
       "@radix-ui/react-menu@2.1.16": "patches/@radix-ui__react-menu@2.1.16.patch"
     }
-  },
-  "license": "Apache-2.0"
+  }
 }

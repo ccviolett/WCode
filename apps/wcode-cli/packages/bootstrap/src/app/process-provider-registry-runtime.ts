@@ -8,7 +8,7 @@ import {
 import {
   isBuiltinModelProviderId,
   resolveRuntimeWCodeEndpointOrigin,
-  WCODE_VERSION,
+  WCODE_UPSTREAM_VERSION,
 } from "@wcode/shared";
 import { dirname, join } from "node:path";
 import {
@@ -75,7 +75,7 @@ export async function startProcessProviderRegistryRuntime(
               downloadWCodeBuiltinRelease({
                 endpointOrigin,
                 signal,
-                appVersion: WCODE_VERSION,
+                appVersion: WCODE_UPSTREAM_VERSION,
                 platform: resolveWCodeBuiltinClientPlatform(),
                 request: options.standalone?.request ?? globalThis.fetch,
                 resolveWcodeJwtToken: () => credentialStore?.load("wcodejwttoken"),

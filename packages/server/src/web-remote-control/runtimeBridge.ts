@@ -90,7 +90,7 @@ export interface ActiveRuntime {
 
 export interface RuntimeBridgeControllerDeps {
   services: ServiceCollection;
-  appVersion: string;
+  appVersion?: string;
   disconnectGraceMs: number;
   terminalOwners: ServerTerminalOwnerRegistry;
   logger: ServerWebRemoteControlLogger;
@@ -274,7 +274,7 @@ export function createRuntimeBridgeController(deps: RuntimeBridgeControllerDeps)
       success: true,
       result: {
         windowControlSessionId: targetRuntime.deviceSid,
-        desktopAppVersion: deps.appVersion,
+        ...(deps.appVersion ? { desktopAppVersion: deps.appVersion } : {}),
         workspaces,
         ...(initialViewState ? { initialViewState } : {}),
         ...(targetRuntime.mobileViewState
