@@ -21,6 +21,8 @@ import type {
   WorkflowRunSidePaneTab,
 } from "@/lib/workspaceSidePane.js";
 import { createCommandEnvelope } from "@/v4/commandFactory.js";
+import type { ConversationProjectionStore } from "@/v4/conversationProjectionStore.js";
+import { useWorkflowRunByRunId } from "@/v4/useConversationProjection.js";
 import type { useV4Conversation } from "@/v4/V4ConversationContext.js";
 
 /** run tab 的 workspace 作用域：打开别的 tab（actor、脚本、产物、后继）时原样带上。 */
@@ -44,15 +46,18 @@ export function useWorkflowRunPaneSettings({
   runs,
   sendCommand,
   sessionConfig,
+  store = null,
   tab,
 }: {
   /** 灰度门（与 Resume 同一道）。 */
   enabled: boolean;
   onOpenWorkflowRun?: (request: OpenScopedWorkflowRunSideTabRequest) => void;
   run: WorkflowRunState | undefined;
-  runs: readonly WorkflowRunState[] | undefined;
+  runs?: readonly WorkflowRunState[] | undefined;
   sendCommand: ReturnType<typeof useV4Conversation>["sendCommand"];
   sessionConfig: SessionConfigState | undefined;
+  /** 父会话投影 store：仅在等待配置后继 run 落地时按 follow.runId 精确订阅，空闲零订阅。 */
+  store?: ConversationProjectionStore | null;
   tab: WorkflowRunSidePaneTab;
 }) {
   const configurable = enabled && isWorkflowRunConfigurable(run);
@@ -99,8 +104,13 @@ export function useWorkflowRunPaneSettings({
     },
     [tab.runId],
   );
+  // 仅当有待跟随的后继 runId 时精确订阅该条 run，避免详情页因其他并发工作流进度重渲染。
+  const followedRun = useWorkflowRunByRunId(store, follow?.runId);
   const successorArrived =
-    follow !== undefined && (runs ?? []).some((candidate) => candidate.runId === follow.runId);
+    follow !== undefined &&
+    (store !== null
+      ? followedRun !== undefined
+      : (runs ?? []).some((candidate) => candidate.runId === follow.runId));
   useEffect(() => {
     if (follow === undefined || !successorArrived) return;
     setFollow(undefined);

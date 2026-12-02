@@ -1,24 +1,78 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import type { TimelinePill } from "@/components/workflow-timeline/timeline-model.js";
+import {
+  buildWorkflowTimeline,
+  type TimelinePill,
+} from "@/components/workflow-timeline/timeline-model.js";
+import { timelineHeight } from "@/components/workflow-timeline/WorkflowTimeline.js";
 import { WorkflowRunDigest } from "@/components/workflow-timeline/WorkflowRunDigest.js";
 import type { WorkflowRunSettingsHost } from "@/components/workflow-timeline/WorkflowRunSettingsPopover.js";
 import { WorkflowSettingsChangeRow } from "@/components/workflow-timeline/WorkflowSettingsChangeRow.js";
 import { isWorkflowRunConfigurable } from "@/components/workflow-timeline/workflowRunSettings.js";
 import { useWorkflowSubagentModelProviderName } from "@/hooks/useWorkflowSubagentModelProviderName.js";
 import { useWCodeIntl } from "@/i18n/IntlProvider.js";
+import {
+  getWorkspaceSidebarResizeRootForElement,
+  isWorkspaceWidthTransitionActiveForElement,
+  WORKSPACE_SIDE_PANE_TRANSITION_END_EVENT,
+  WORKSPACE_SIDEBAR_RESIZE_END_EVENT,
+} from "@/lib/workspaceSidebarResizeState.js";
 import type { ConversationRowRenderContext } from "@/v4/conversationRowContext.js";
 import {
   useWorkflowPendingQuestionsByRunId,
   useWorkflowRunSummaryByRunId,
 } from "@/v4/useConversationProjection.js";
 import type { WorkflowTurnDigest } from "@/v4/workflowTurnDigests.js";
-import { resolveWorkflowRunOpenToolCallId } from "@/v4/workflowRunCardJoin.js";
+import {
+  getWorkflowRunsIndex,
+  resolveWorkflowRunOpenToolCallId,
+} from "@/v4/workflowRunCardJoin.js";
 
 /** 单回合超过 12 张工作流卡时启用外层时间线同步虚拟化（Spec 001 AC-010），避免百并发 DOM 过载。 */
 const WORKFLOW_DIGEST_VIRTUALIZE_THRESHOLD = 12;
 const WORKFLOW_DIGEST_ESTIMATED_HEIGHT_PX = 172;
+const WORKFLOW_DIGEST_CHROME_HEIGHT_PX = 56;
+const WORKFLOW_DIGEST_SINGLE_LINE_HEIGHT_PX = 52;
+const WORKFLOW_DIGEST_SETTINGS_ROW_HEIGHT_PX = 28;
+const WORKFLOW_DIGEST_ARTIFACTS_ROW_HEIGHT_PX = 32;
 const WORKFLOW_DIGEST_GAP_PX = 12;
+
+/**
+ * 基于已缓存时间线模型精确估算单张运行卡高度（STF08）：
+ * 命中 `sharedTimelineModel` WeakMap 缓存（O(1)），避免固定 172px 估算值导致展开卡在滚入视口时
+ * 突增 80-120px 引发内外两层虚拟列表级联跳动。
+ */
+function estimateWorkflowDigestHeightPx(
+  digest: WorkflowTurnDigest | undefined,
+  projectionStore: ConversationRowRenderContext["projectionStore"],
+): number {
+  if (digest === undefined) return WORKFLOW_DIGEST_ESTIMATED_HEIGHT_PX;
+  if (digest.rowOnly && digest.settings !== undefined) {
+    return WORKFLOW_DIGEST_SETTINGS_ROW_HEIGHT_PX;
+  }
+  const liveRun =
+    projectionStore != null
+      ? getWorkflowRunsIndex(projectionStore.getState().snapshot?.workflowRuns?.runs).byRunId.get(
+          digest.runId,
+        )
+      : undefined;
+  const run = liveRun ?? digest.summary?.run;
+  const settingsHeight = digest.settings !== undefined ? WORKFLOW_DIGEST_SETTINGS_ROW_HEIGHT_PX : 0;
+  if (digest.graph === undefined || digest.graph.steps.length === 0 || run === undefined) {
+    return WORKFLOW_DIGEST_SINGLE_LINE_HEIGHT_PX + settingsHeight;
+  }
+  const model = buildWorkflowTimeline(digest.graph, run, digest.holeLabels);
+  if (model.stations.length === 0) {
+    return WORKFLOW_DIGEST_SINGLE_LINE_HEIGHT_PX + settingsHeight;
+  }
+  const artifactsHeight =
+    run.artifacts !== undefined && run.artifacts.length > 0
+      ? WORKFLOW_DIGEST_ARTIFACTS_ROW_HEIGHT_PX
+      : 0;
+  return (
+    WORKFLOW_DIGEST_CHROME_HEIGHT_PX + timelineHeight(model) + 8 + artifactsHeight + settingsHeight
+  );
+}
 
 interface WorkflowDigestEntryProps {
   context: ConversationRowRenderContext;
@@ -262,6 +316,8 @@ const VirtualizedWorkflowDigestList = memo(function VirtualizedWorkflowDigestLis
   const containerRef = useRef<HTMLDivElement>(null);
   const digestsRef = useRef(digests);
   digestsRef.current = digests;
+  const projectionStoreRef = useRef(context.projectionStore);
+  projectionStoreRef.current = context.projectionStore;
   const [scrollElement, setScrollElement] = useState<HTMLElement | null>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
 
@@ -284,20 +340,55 @@ const VirtualizedWorkflowDigestList = memo(function VirtualizedWorkflowDigestLis
       setScrollMargin((previous) => (Math.abs(previous - nextMargin) <= 1 ? previous : nextMargin));
     };
     updateScrollMargin();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(updateScrollMargin);
-    observer.observe(scrollElement);
-    if (scrollElement.firstElementChild instanceof Element) {
-      observer.observe(scrollElement.firstElementChild);
+    // Bugfix（STF08）：同时观察 3 层嵌套容器时，侧栏展开每帧会同步触发多次 getBoundingClientRect，
+    // 按 rAF 合并测量并在侧栏宽度过渡/拖拽期间暂缓写回（scrollMargin 不影响卡内相对位置），
+    // 待过渡结束事件到达后再一次性补齐对齐，避免内外虚拟器级联重渲与 ResizeObserver loop 告警。
+    let marginFrame: number | null = null;
+    const scheduleScrollMarginUpdate = () => {
+      if (marginFrame !== null) return;
+      marginFrame = window.requestAnimationFrame(() => {
+        marginFrame = null;
+        if (isWorkspaceWidthTransitionActiveForElement(container)) return;
+        updateScrollMargin();
+      });
+    };
+    const shellElement = getWorkspaceSidebarResizeRootForElement(container);
+    shellElement?.addEventListener(
+      WORKSPACE_SIDE_PANE_TRANSITION_END_EVENT,
+      scheduleScrollMarginUpdate,
+    );
+    shellElement?.addEventListener(WORKSPACE_SIDEBAR_RESIZE_END_EVENT, scheduleScrollMarginUpdate);
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(scheduleScrollMarginUpdate);
+      observer.observe(scrollElement);
+      if (scrollElement.firstElementChild instanceof Element) {
+        observer.observe(scrollElement.firstElementChild);
+      }
+      if (container.parentElement instanceof Element) {
+        observer.observe(container.parentElement);
+      }
     }
-    if (container.parentElement instanceof Element) {
-      observer.observe(container.parentElement);
-    }
-    return () => observer.disconnect();
+    return () => {
+      shellElement?.removeEventListener(
+        WORKSPACE_SIDE_PANE_TRANSITION_END_EVENT,
+        scheduleScrollMarginUpdate,
+      );
+      shellElement?.removeEventListener(
+        WORKSPACE_SIDEBAR_RESIZE_END_EVENT,
+        scheduleScrollMarginUpdate,
+      );
+      if (marginFrame !== null) window.cancelAnimationFrame(marginFrame);
+      observer?.disconnect();
+    };
   }, [digests.length, scrollElement]);
 
   const getScrollElement = useCallback(() => scrollElement, [scrollElement]);
-  const estimateSize = useCallback(() => WORKFLOW_DIGEST_ESTIMATED_HEIGHT_PX, []);
+  const estimateSize = useCallback(
+    (index: number) =>
+      estimateWorkflowDigestHeightPx(digestsRef.current[index], projectionStoreRef.current),
+    [],
+  );
   const getItemKey = useCallback((index: number) => digestsRef.current[index]?.key ?? index, []);
 
   const virtualizer = useVirtualizer({

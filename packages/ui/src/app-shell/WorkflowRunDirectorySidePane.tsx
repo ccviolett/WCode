@@ -444,9 +444,12 @@ const WorkflowRunDirectoryContents = memo(function WorkflowRunDirectoryContents(
 });
 
 export const WorkflowRunDirectorySidePane = memo(function WorkflowRunDirectorySidePane({
+  active = true,
   onOpenWorkflowRun,
   tab,
 }: {
+  /** 当前标签是否处于可见激活态；隐藏或非当前标签时卸下订阅与 DOM（STF08）。 */
+  active?: boolean;
   onOpenWorkflowRun: (request: OpenScopedWorkflowRunSideTabRequest) => void;
   tab: WorkflowRunDirectorySidePaneTab;
 }) {
@@ -458,6 +461,7 @@ export const WorkflowRunDirectorySidePane = memo(function WorkflowRunDirectorySi
     }),
     [tab.remoteSessionId, tab.workspaceIdentity, tab.workspacePath],
   );
+  if (!active) return null;
   return (
     <V4PaneConversationProvider scope={scope}>
       <WorkflowRunDirectoryContents tab={tab} onOpenWorkflowRun={onOpenWorkflowRun} />

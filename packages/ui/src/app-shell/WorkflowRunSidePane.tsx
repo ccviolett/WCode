@@ -48,11 +48,16 @@ import { createCommandEnvelope } from "@/v4/commandFactory.js";
 import {
   buildWorkflowFillGraphByRunId,
   buildWorkflowGraphByToolCallId,
-  resolveWorkflowRunGraphForRun,
+  resolveWorkflowRunGraph,
+  WORKFLOW_SETTINGS_TOOL_CALL_PREFIX,
 } from "@/v4/workflowRunCardJoin.js";
+import type { ConversationStoreState } from "@/v4/conversationProjectionStore.js";
 import type { PaneWorkspaceScope } from "@/v4/paneLayoutStore.js";
-import type { SessionLease } from "@/v4/sessionDataLayer.js";
-import { useConversationProjection } from "@/v4/useConversationProjection.js";
+import {
+  useConversationProjectionSelector,
+  useWorkflowJoinRows,
+  useWorkflowRunByRunId,
+} from "@/v4/useConversationProjection.js";
 import { useV4Conversation, V4PaneConversationProvider } from "@/v4/V4ConversationContext.js";
 
 /**
@@ -64,12 +69,14 @@ const EMPTY_QUESTIONS: readonly WorkflowRunPendingQuestion[] = [];
 const EMPTY_ARTIFACTS: readonly WorkflowRunArtifactSummary[] = [];
 
 const WorkflowRunContent = memo(function WorkflowRunContent({
+  deferHeavyContent = false,
   tab,
   onOpenWorkflowActorSession,
   onOpenWorkflowArtifact,
   onOpenWorkflowRun,
   onOpenWorkflowWorkspace,
 }: {
+  deferHeavyContent?: boolean;
   tab: WorkflowRunSidePaneTab;
   onOpenWorkflowActorSession?: (request: OpenScopedWorkflowActorSessionSideTabRequest) => void;
   onOpenWorkflowArtifact?: (request: OpenScopedWorkflowArtifactSideTabRequest) => void;
@@ -80,17 +87,13 @@ const WorkflowRunContent = memo(function WorkflowRunContent({
 }) {
   const { intl } = useWCodeIntl();
   const { layer, sendCommand } = useV4Conversation();
-  const [lease, setLease] = useState<SessionLease | null>(null);
 
-  // 详情页重新订阅**父会话**的投影（照 PlanDetailSidePane）：运行态是父会话的权威投影，
-  // 不是这个面板的本地查询缓存。
-  useEffect(() => {
-    const nextLease = layer.acquire(tab.parentSessionId);
-    setLease(nextLease);
-    return () => nextLease.release();
-  }, [layer, tab.parentSessionId]);
-  const state = useConversationProjection(lease);
-  const snapshot = state.snapshot;
+  // Bugfix（STF08）：原 useEffect + setLease 导致首帧先渲染空态再二次提交，且全量
+  // useConversationProjection(lease) 会让其他并发 run 的进度事件反复触发整页重扫 rows.window。
+  // 改为渲染期同步拿父会话租约，并仅按 runId 与工作流联接行精确订阅。
+  const lease = useMemo(() => layer.acquire(tab.parentSessionId), [layer, tab.parentSessionId]);
+  useEffect(() => () => lease.release(), [lease]);
+
   // 打开请求里的 workspace 作用域（actor / 脚本 / 产物 / 后继 tab 都带同一份）。
   const { remoteSessionId, workspaceIdentity, workspacePath } = tab;
   const tabScope = useMemo(
@@ -98,18 +101,19 @@ const WorkflowRunContent = memo(function WorkflowRunContent({
     [remoteSessionId, workspaceIdentity, workspacePath],
   );
 
-  const run = useMemo(
-    () => snapshot?.workflowRuns?.runs.find((candidate) => candidate.runId === tab.runId),
-    [snapshot?.workflowRuns, tab.runId],
-  );
+  const run = useWorkflowRunByRunId(lease.store, tab.runId);
   // 后继（`run.supersededBy`）要在投影里、且带自己的发起行 id 才开得了：打开请求的 toolCallId 是
   // 详情页找图的钥匙，填错会让后继的详情页落「历史里没有这张图」。
-  const successor = useMemo(() => {
-    const supersededBy = run?.supersededBy;
-    if (supersededBy === undefined) return undefined;
-    const candidate = snapshot?.workflowRuns?.runs.find((item) => item.runId === supersededBy);
-    return candidate?.toolCallId === undefined ? undefined : candidate;
-  }, [run?.supersededBy, snapshot?.workflowRuns]);
+  const successorCandidate = useWorkflowRunByRunId(lease.store, run?.supersededBy);
+  const successor = successorCandidate?.toolCallId === undefined ? undefined : successorCandidate;
+  const workflowJoinRows = useWorkflowJoinRows(lease.store);
+  const selectSessionConfig = useCallback(
+    (state: ConversationStoreState) =>
+      state.snapshot?.sessionId === tab.parentSessionId ? state.snapshot.config : undefined,
+    [tab.parentSessionId],
+  );
+  const sessionConfig = useConversationProjectionSelector(lease.store, selectSessionConfig);
+
   const handleOpenSuccessor = useCallback(() => {
     if (successor?.toolCallId === undefined) return;
     onOpenWorkflowRun?.({
@@ -126,21 +130,34 @@ const WorkflowRunContent = memo(function WorkflowRunContent({
   // 有界的，老对话里翻不到发起行是正常情况，不是错误——此时没有图可给。
   // 「配置」修订出来的 run 在设置轮落地之前借前驱的图（规则与理由见 resolveWorkflowRunGraph）。
   // 补全过的 run 取最新补全行的有效脚本图（docs/dynamic-workflow/presentation.md「Holes on the timeline」）。
-  const { graph, holeLabels } = useMemo(() => {
-    const fills = buildWorkflowFillGraphByRunId(snapshot?.rows.window);
-    const graphs = buildWorkflowGraphByToolCallId(snapshot?.rows.window);
-    const runs = snapshot?.workflowRuns?.runs;
+  const { directGraph, graphs, holeLabels } = useMemo(() => {
+    const fills = buildWorkflowFillGraphByRunId(workflowJoinRows);
+    const nextGraphs = buildWorkflowGraphByToolCallId(workflowJoinRows);
+    const fill = fills.get(tab.runId);
     return {
-      graph: resolveWorkflowRunGraphForRun(graphs, fills, tab.toolCallId, tab.runId, runs),
-      holeLabels: fills.get(tab.runId)?.holeLabels,
+      directGraph: fill?.graph ?? nextGraphs.get(tab.toolCallId),
+      graphs: nextGraphs,
+      holeLabels: fill?.holeLabels,
     };
-  }, [snapshot?.rows.window, snapshot?.workflowRuns, tab.runId, tab.toolCallId]);
+  }, [workflowJoinRows, tab.runId, tab.toolCallId]);
+  const needsSettingsBorrow =
+    directGraph === undefined && tab.toolCallId.startsWith(WORKFLOW_SETTINGS_TOOL_CALL_PREFIX);
+  const selectBorrowedGraph = useCallback(
+    (state: ConversationStoreState) =>
+      resolveWorkflowRunGraph(graphs, tab.toolCallId, state.snapshot?.workflowRuns?.runs),
+    [graphs, tab.toolCallId],
+  );
+  const borrowedGraph = useConversationProjectionSelector(
+    needsSettingsBorrow ? lease.store : null,
+    selectBorrowedGraph,
+  );
+  const graph = directGraph ?? borrowedGraph;
 
   // 直接启动的来龙去脉：作用域、说明、实参与
   // 「由你从工作流中枢启动」。只对中枢启动的 run 在场；工具路径发起的 run 没有这一节。
   const provenance = useMemo(
-    () => resolveWorkflowLaunchProvenance(snapshot?.rows.window, tab.toolCallId),
-    [snapshot?.rows.window, tab.toolCallId],
+    () => resolveWorkflowLaunchProvenance(workflowJoinRows, tab.toolCallId),
+    [workflowJoinRows, tab.toolCallId],
   );
 
   // 一个模型，三处消费：清单与摘要行都从它出发。
@@ -235,9 +252,9 @@ const WorkflowRunContent = memo(function WorkflowRunContent({
   const settings = useWorkflowRunPaneSettings({
     enabled: dynamicWorkflowEnabled,
     run,
-    runs: snapshot?.workflowRuns?.runs,
     sendCommand,
-    sessionConfig: snapshot?.sessionId === tab.parentSessionId ? snapshot?.config : undefined,
+    sessionConfig,
+    store: lease.store,
     tab,
     ...(onOpenWorkflowRun === undefined ? {} : { onOpenWorkflowRun }),
   });
@@ -347,7 +364,7 @@ const WorkflowRunContent = memo(function WorkflowRunContent({
     >
       {/* 「保存 / 再次运行」（docs/dynamic-workflow/transcript-and-notifications.md「Saving the run,
           and running it again」）：与完成卡同一个控制器，因此同一个 run 在两处说同一句话。 */}
-      <WorkflowRunPaneSaveSlots rows={snapshot?.rows.window} run={run} tab={tab}>
+      <WorkflowRunPaneSaveSlots rows={workflowJoinRows} run={run} tab={tab}>
         {(slots) => (
           <WorkflowRunStatusHeader
             cancellable={cancellable}
@@ -396,42 +413,61 @@ const WorkflowRunContent = memo(function WorkflowRunContent({
       {/*
        * 阶段清单：时间线读作一份纵向清单，
        *           升级问题挂在提问者那一行下面。图不可得（老对话翻不到发起行）时念一句「图不可用」。
+       * 200ms 展开过渡期间先展示真实状态头，等宽度过渡收敛后再挂载重型阶段清单与产物区（STF08）。
        */}
-      {graph !== undefined && model !== undefined ? (
-        <WorkflowRunPhaseList
-          graph={graph}
-          model={model}
-          pendingQuestions={pendingQuestions}
-          run={run}
-          {...(onOpenWorkflowActorSession === undefined ? {} : { onOpenActor: handleOpenActor })}
-          {...(onOpenWorkflowWorkspace === undefined
-            ? {}
-            : { onOpenWorkspace: handleOpenWorkspace })}
-          {...(landing === undefined ? {} : { landing })}
-          {...(subagentModelProviderName === undefined ? {} : { subagentModelProviderName })}
-        />
-      ) : (
-        <p
-          className="flex-1 px-4 py-3 text-ui-xs text-foreground-subtle"
-          data-testid="workflow-run-graph-unavailable"
+      {deferHeavyContent ? (
+        <div
+          aria-hidden="true"
+          className="flex flex-1 flex-col gap-2.5 px-4 py-3"
+          data-testid="workflow-run-transition-placeholder"
         >
-          {intl.formatMessage({ id: "chat.toolCall.workflow.run.graph.unavailable" })}
-        </p>
-      )}
+          <div className="h-8 w-2/3 rounded-md bg-surface" />
+          <div className="h-8 w-5/6 rounded-md bg-surface" />
+          <div className="h-8 w-1/2 rounded-md bg-surface" />
+        </div>
+      ) : (
+        <>
+          {graph !== undefined && model !== undefined ? (
+            <WorkflowRunPhaseList
+              graph={graph}
+              model={model}
+              pendingQuestions={pendingQuestions}
+              run={run}
+              {...(onOpenWorkflowActorSession === undefined
+                ? {}
+                : { onOpenActor: handleOpenActor })}
+              {...(onOpenWorkflowWorkspace === undefined
+                ? {}
+                : { onOpenWorkspace: handleOpenWorkspace })}
+              {...(landing === undefined ? {} : { landing })}
+              {...(subagentModelProviderName === undefined ? {} : { subagentModelProviderName })}
+            />
+          ) : (
+            <p
+              className="flex-1 px-4 py-3 text-ui-xs text-foreground-subtle"
+              data-testid="workflow-run-graph-unavailable"
+            >
+              {intl.formatMessage({ id: "chat.toolCall.workflow.run.graph.unavailable" })}
+            </p>
+          )}
 
-      {/*
-       * Artifacts 区：脚本用 `artifact.*` 交付给**用户**的产出。面板的最后一节、默认展开——它是
-       *           这次运行的交付物，也是用户打开这块面板最常见的目的。零件时整区缺席；失败与取消的
-       *           run 一样渲染（一个死在第 12 步的 run 仍然可能已经交付了一份 pdf）。`report` 条目、
-       *           事件日志与脚本原文三节已撤走：技术细节，读者是模型与 CLI。
-       */}
-      {artifacts.length === 0 ? null : (
-        <WorkflowRunArtifactsSection
-          artifacts={artifacts}
-          runId={tab.runId}
-          sessionId={tab.parentSessionId}
-          {...(onOpenWorkflowArtifact === undefined ? {} : { onOpenArtifact: handleOpenArtifact })}
-        />
+          {/*
+           * Artifacts 区：脚本用 `artifact.*` 交付给**用户**的产出。面板的最后一节、默认展开——它是
+           *           这次运行的交付物，也是用户打开这块面板最常见的目的。零件时整区缺席；失败与取消的
+           *           run 一样渲染（一个死在第 12 步的 run 仍然可能已经交付了一份 pdf）。`report` 条目、
+           *           事件日志与脚本原文三节已撤走：技术细节，读者是模型与 CLI。
+           */}
+          {artifacts.length === 0 ? null : (
+            <WorkflowRunArtifactsSection
+              artifacts={artifacts}
+              runId={tab.runId}
+              sessionId={tab.parentSessionId}
+              {...(onOpenWorkflowArtifact === undefined
+                ? {}
+                : { onOpenArtifact: handleOpenArtifact })}
+            />
+          )}
+        </>
       )}
     </div>
   );
@@ -449,12 +485,18 @@ const WorkflowRunContent = memo(function WorkflowRunContent({
  * journal 的读面一个没动（事件查询、report 行仍在），撤掉的只是它们在这里的显示。
  */
 export const WorkflowRunSidePane = memo(function WorkflowRunSidePane({
+  active = true,
+  deferHeavyContent = false,
   tab,
   onOpenWorkflowActorSession,
   onOpenWorkflowArtifact,
   onOpenWorkflowRun,
   onOpenWorkflowWorkspace,
 }: {
+  /** 当前标签是否处于可见激活态；隐藏或非当前标签时卸下订阅与 DOM，避免多标签后台空转（STF08）。 */
+  active?: boolean;
+  /** 侧栏 200ms 展开过渡中，暂缓挂载阶段清单与产物区以保障动画帧率（STF08）。 */
+  deferHeavyContent?: boolean;
   tab: WorkflowRunSidePaneTab;
   /** 子代理行 → actor transcript tab。缺省即行不可点。 */
   onOpenWorkflowActorSession?: (request: OpenScopedWorkflowActorSessionSideTabRequest) => void;
@@ -474,9 +516,12 @@ export const WorkflowRunSidePane = memo(function WorkflowRunSidePane({
     [tab.remoteSessionId, tab.workspaceIdentity, tab.workspacePath],
   );
 
+  if (!active) return null;
+
   return (
     <V4PaneConversationProvider scope={scope}>
       <WorkflowRunContent
+        deferHeavyContent={deferHeavyContent}
         tab={tab}
         {...(onOpenWorkflowActorSession === undefined ? {} : { onOpenWorkflowActorSession })}
         {...(onOpenWorkflowWorkspace === undefined ? {} : { onOpenWorkflowWorkspace })}

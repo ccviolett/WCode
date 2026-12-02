@@ -201,80 +201,86 @@ export function WorkflowCardHeader({
       id: expanded ? "chat.toolCall.collapseDetails" : "chat.toolCall.expandDetails",
     });
   return (
-    <div
-      className="flex min-w-0 flex-wrap items-center gap-2 text-ui-base"
-      data-testid="workflow-card-header"
-    >
-      {WORKFLOW_CARD_ICON}
-      {/* 种类词按文案换（key=文案，旧词退场新词进场）。换词的 wf-swap 必须包在扫光的
-          animated-gradient-text **外面**：background-clip:text 只裁到自己这一层的文字，
-          子元素一旦被 transform/opacity 动画提到独立图层，字就成了透明——表头上只剩一段空白。 */}
-      <span className="shrink-0 whitespace-nowrap font-medium" data-testid="workflow-card-kind">
-        <span className="wf-swap" key={typeof kind === "string" ? kind : undefined}>
-          <span className={live ? "animated-gradient-text" : "text-foreground"}>{kind}</span>
-        </span>
-      </span>
-      <span
-        // 名称是 UI 文本；工具摘要与取消等状态共用的卡片表头都要经过同一修正。
-        // 手机分享页的状态簇曾把名称挤到 0 宽；名称保留最小宽度，空间不足时状态整组换行。
-        className="min-w-20 flex-1 truncate text-foreground-subtle"
-        data-testid="workflow-card-name"
-        title={name}
+    // Bugfix（STF08）：原表头全局使用 flex-wrap，在 CSS Flexbox 中换行判定按子项未截断的自然宽度
+    // 计算，导致桌面分屏缩窄到 ~630px 时 detail 尚未 truncate 整个右簇就被折成第二行、卡片突增 ~32px
+    // 高度并触发内外虚拟列表级联重排。改为按卡片容器宽（>=420px）保持单行 flex-nowrap，让 name 与
+    // detail 经 min-w-0 truncate 平滑缩短；<420px（手机/窄分享页）仍保留 flex-wrap。
+    <div className="@container/wf-card-header w-full min-w-0">
+      <div
+        className="flex min-w-0 flex-wrap items-center gap-2 text-ui-base @min-[420px]/wf-card-header:flex-nowrap"
+        data-testid="workflow-card-header"
       >
-        {name}
-      </span>
-      {/* 右簇可压缩，簇里只有细节串会让位：芯片、状态与按钮都是 shrink-0（Button 基类自带），
-          细节串 min-w-0 + truncate，于是负空间全落在它身上，Configure / Stop / ⤢ 留在卡内。
-          簇上的 min-w-0 是必需的，别当成冗余删掉：flex item 的 automatic minimum size 等于
-          min-content，而 truncate 的 `white-space:nowrap` 让细节串的 min-content 就是整串字宽
-          ——`overflow:hidden` 与子元素的 min-w-0 都不会把它算小。不写簇的 min-w-0，簇的地板
-          就是「整串细节 + 按钮」，它一个像素都不会缩，按钮照样被顶出卡外（本次修复的起因）。
-          浏览器实测（卡宽逐档收窄）：修复前 520px 起按钮就出界；修复后 290px 以上零溢出，
-          带待答问题芯片时 380px——芯片也是 shrink-0，它把地板整体抬高。
-          ml-auto 只在右簇换行到独立行时生效（分享页窄屏）：名称是 flex-1，同行时它没有作用。 */}
-      <span className="ml-auto flex min-w-0 items-center gap-2">
-        {leading}
-        {status}
-        {detail === undefined || detail.length === 0 ? null : (
-          <span
-            className="min-w-0 truncate text-ui-base tabular-nums text-foreground-subtlest"
-            data-testid="workflow-card-detail"
-            {...(detailTitle === undefined ? {} : { title: detailTitle })}
-          >
-            {detail}
+        {WORKFLOW_CARD_ICON}
+        {/* 种类词按文案换（key=文案，旧词退场新词进场）。换词的 wf-swap 必须包在扫光的
+            animated-gradient-text **外面**：background-clip:text 只裁到自己这一层的文字，
+            子元素一旦被 transform/opacity 动画提到独立图层，字就成了透明——表头上只剩一段空白。 */}
+        <span className="shrink-0 whitespace-nowrap font-medium" data-testid="workflow-card-kind">
+          <span className="wf-swap" key={typeof kind === "string" ? kind : undefined}>
+            <span className={live ? "animated-gradient-text" : "text-foreground"}>{kind}</span>
           </span>
-        )}
-        {trailing}
-        {onOpenDetails === undefined ? null : (
-          <ControlHintTooltip title={openLabel} side="top">
+        </span>
+        <span
+          // 名称是 UI 文本；工具摘要与取消等状态共用的卡片表头都要经过同一修正。
+          // 手机分享页的状态簇曾把名称挤到 0 宽；名称保留最小宽度，空间不足时状态整组换行。
+          className="min-w-20 flex-1 truncate text-foreground-subtle"
+          data-testid="workflow-card-name"
+          title={name}
+        >
+          {name}
+        </span>
+        {/* 右簇可压缩，簇里只有细节串会让位：芯片、状态与按钮都是 shrink-0（Button 基类自带），
+            细节串 min-w-0 + truncate，于是负空间全落在它身上，Configure / Stop / ⤢ 留在卡内。
+            簇上的 min-w-0 是必需的，别当成冗余删掉：flex item 的 automatic minimum size 等于
+            min-content，而 truncate 的 `white-space:nowrap` 让细节串的 min-content 就是整串字宽
+            ——`overflow:hidden` 与子元素的 min-w-0 都不会把它算小。不写簇的 min-w-0，簇的地板
+            就是「整串细节 + 按钮」，它一个像素都不会缩，按钮照样被顶出卡外（本次修复的起因）。
+            浏览器实测（卡宽逐档收窄）：修复前 520px 起按钮就出界；修复后 290px 以上零溢出，
+            带待答问题芯片时 380px——芯片也是 shrink-0，它把地板整体抬高。
+            ml-auto 只在右簇换行到独立行时生效（分享页窄屏）：名称是 flex-1，同行时它没有作用。 */}
+        <span className="ml-auto flex min-w-0 items-center gap-2">
+          {leading}
+          {status}
+          {detail === undefined || detail.length === 0 ? null : (
+            <span
+              className="min-w-0 truncate text-ui-base tabular-nums text-foreground-subtlest"
+              data-testid="workflow-card-detail"
+              {...(detailTitle === undefined ? {} : { title: detailTitle })}
+            >
+              {detail}
+            </span>
+          )}
+          {trailing}
+          {onOpenDetails === undefined ? null : (
+            <ControlHintTooltip title={openLabel} side="top">
+              <Button
+                aria-label={openLabel}
+                data-testid="workflow-card-open-details"
+                onClick={onOpenDetails}
+                size="icon-md"
+                type="button"
+                variant="ghost"
+              >
+                <Maximize2Icon className="size-3.5" />
+              </Button>
+            </ControlHintTooltip>
+          )}
+          {onToggle === undefined ? null : (
             <Button
-              aria-label={openLabel}
-              data-testid="workflow-card-open-details"
-              onClick={onOpenDetails}
+              aria-expanded={expanded}
+              aria-label={toggleLabel}
+              data-testid="workflow-card-toggle"
+              onClick={onToggle}
               size="icon-md"
               type="button"
               variant="ghost"
             >
-              <Maximize2Icon className="size-3.5" />
+              <ChevronRightIcon
+                className={cn("size-4 transition-transform", expanded && "rotate-90")}
+              />
             </Button>
-          </ControlHintTooltip>
-        )}
-        {onToggle === undefined ? null : (
-          <Button
-            aria-expanded={expanded}
-            aria-label={toggleLabel}
-            data-testid="workflow-card-toggle"
-            onClick={onToggle}
-            size="icon-md"
-            type="button"
-            variant="ghost"
-          >
-            <ChevronRightIcon
-              className={cn("size-4 transition-transform", expanded && "rotate-90")}
-            />
-          </Button>
-        )}
-      </span>
+          )}
+        </span>
+      </div>
     </div>
   );
 }

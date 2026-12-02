@@ -35,7 +35,7 @@ import {
   formatWorkspaceDuration,
 } from "@/app-shell/workflowWorkspaceTranscript.js";
 import type { PaneWorkspaceScope } from "@/v4/paneLayoutStore.js";
-import { useConversationProjection } from "@/v4/useConversationProjection.js";
+import { useWorkflowJoinRows, useWorkflowRunByRunId } from "@/v4/useConversationProjection.js";
 import { useV4Conversation, V4PaneConversationProvider } from "@/v4/V4ConversationContext.js";
 
 /** 条目到场的错位：每个 24 ms，封顶 360 ms——第 16 个之后一起落地，长清单不该等半秒。 */
@@ -43,6 +43,8 @@ const CARD_STAGGER_MS = 24;
 const CARD_STAGGER_CAP_MS = 360;
 
 interface WorkflowWorkspaceSidePaneProps {
+  /** 当前标签是否处于可见激活态；隐藏或非当前标签时卸下订阅与 DOM（STF08）。 */
+  active?: boolean;
   tab: WorkflowWorkspaceSidePaneTab;
   focused: boolean;
   onOpenCodeViewer?: (source: CodeViewerSource) => void;
@@ -132,21 +134,18 @@ const WorkflowWorkspaceContent = memo(function WorkflowWorkspaceContent({
   const { layer } = useV4Conversation();
 
   // 父会话租约走渲染期同步建连（同 actor 面板）：首帧就要有投影，落点与状态叠加都读它。
+  // 仅按 runId 与工作流联接行精确订阅，避免其他并发 run 进度触发整页重扫（STF08）。
   const lease = useMemo(() => layer.acquire(tab.parentSessionId), [layer, tab.parentSessionId]);
   useEffect(() => () => lease.release(), [lease]);
-  const snapshot = useConversationProjection(lease).snapshot;
-
-  const run = useMemo(
-    () => snapshot?.workflowRuns?.runs.find((candidate) => candidate.runId === tab.runId),
-    [snapshot?.workflowRuns, tab.runId],
-  );
+  const run = useWorkflowRunByRunId(lease.store, tab.runId);
+  const workflowJoinRows = useWorkflowJoinRows(lease.store);
   // 补全过的 run 取最新补全行的有效脚本图（docs/dynamic-workflow/presentation.md「Holes on the timeline」）：
   // 脚本 transcript 的落点按站，站必须是补全之后的那一张表。
   const graph = useMemo(
     () =>
-      buildWorkflowFillGraphByRunId(snapshot?.rows.window).get(tab.runId)?.graph ??
-      buildWorkflowGraphByToolCallId(snapshot?.rows.window).get(tab.toolCallId),
-    [snapshot?.rows.window, tab.runId, tab.toolCallId],
+      buildWorkflowFillGraphByRunId(workflowJoinRows).get(tab.runId)?.graph ??
+      buildWorkflowGraphByToolCallId(workflowJoinRows).get(tab.toolCallId),
+    [workflowJoinRows, tab.runId, tab.toolCallId],
   );
 
   const workspace = useWorkflowRunWorkspace({
@@ -348,6 +347,7 @@ const WorkflowWorkspaceContent = memo(function WorkflowWorkspaceContent({
  * + 内容；内容自己取数（两条 journal 查询），不嵌 SessionPane——工作区没有会话。
  */
 export const WorkflowWorkspaceSidePane = memo(function WorkflowWorkspaceSidePane({
+  active = true,
   tab,
   focused,
   onOpenCodeViewer,
@@ -360,6 +360,7 @@ export const WorkflowWorkspaceSidePane = memo(function WorkflowWorkspaceSidePane
     }),
     [tab.remoteSessionId, tab.workspaceIdentity, tab.workspacePath],
   );
+  if (!active) return null;
   return (
     <V4PaneConversationProvider scope={scope}>
       <WorkflowWorkspaceContent tab={tab} focused={focused} onOpenCodeViewer={onOpenCodeViewer} />

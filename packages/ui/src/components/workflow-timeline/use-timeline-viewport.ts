@@ -1,4 +1,10 @@
 import { useEffect, useLayoutEffect, useState } from "react";
+import {
+  getWorkspaceSidebarResizeRootForElement,
+  isWorkspaceWidthTransitionActiveForElement,
+  WORKSPACE_SIDE_PANE_TRANSITION_END_EVENT,
+  WORKSPACE_SIDEBAR_RESIZE_END_EVENT,
+} from "@/lib/workspaceSidebarResizeState.js";
 
 /**
  * 滚动视口的三个数（scrollLeft / clientWidth / scrollWidth）与「正在滚」标记。
@@ -32,12 +38,35 @@ function measure(element: HTMLElement): Omit<TimelineViewport, "scrolling"> {
   };
 }
 
-/** 把一次测量并进上一份视口；三个数与 scrolling 都没变就返回上一份，React 据此跳过这轮渲染。 */
+function isUnscrolledNonOverflow(
+  viewport: Pick<TimelineViewport, "clientWidth" | "scrollLeft" | "scrollWidth">,
+): boolean {
+  return (
+    viewport.clientWidth > 0 &&
+    viewport.scrollLeft === 0 &&
+    viewport.scrollWidth <= viewport.clientWidth
+  );
+}
+
+/**
+ * 把一次测量并进上一份视口；三个数与 scrolling 都没变就返回上一份，React 据此跳过这轮渲染。
+ *
+ * Bugfix（STF08）：侧栏 200ms 展开过渡期间，左侧对话列宽度每帧都在变。对于本身未溢出且未滚动的
+ * 时间线（`scrollWidth <= clientWidth && scrollLeft === 0`），`WorkflowTimeline` 既不折叠边檐
+ * 也不画滚动条/遮罩，像素宽度变化不影响任何可见 DOM；直接复用旧对象可避免每帧触发十余张工作流卡白重渲染。
+ */
 function merge(
   previous: TimelineViewport,
   measured: Omit<TimelineViewport, "scrolling">,
   scrolling = previous.scrolling,
 ): TimelineViewport {
+  if (
+    previous.scrolling === scrolling &&
+    isUnscrolledNonOverflow(previous) &&
+    isUnscrolledNonOverflow(measured)
+  ) {
+    return previous;
+  }
   return previous.clientWidth === measured.clientWidth &&
     previous.scrollLeft === measured.scrollLeft &&
     previous.scrollWidth === measured.scrollWidth &&
@@ -64,6 +93,7 @@ export function useTimelineViewport(
   useEffect(() => {
     if (element === null) return;
     let frame: number | undefined;
+    let resizeFrame: number | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const onScroll = () => {
       if (frame !== undefined) return;
@@ -81,17 +111,35 @@ export function useTimelineViewport(
     };
     element.addEventListener("scroll", onScroll, { passive: true });
     let observer: ResizeObserver | undefined;
-    if (typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(() => {
+    const shellElement = getWorkspaceSidebarResizeRootForElement(element);
+    const scheduleResizeMeasure = () => {
+      if (resizeFrame !== undefined) return;
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = undefined;
+        // Bugfix（STF08）：右侧边栏 200ms 宽度过渡或左侧栏拖拽期间，溢出工作流卡每帧都会收到
+        // 新的 clientWidth，若逐帧 setViewport 会触发十余张卡重算 foldStations + 重建 mask-image。
+        // 横向时间线高度固定、过渡期靠原生 overflow-x 裁切即可，待结束事件到达后再一次性精准结算。
+        if (isWorkspaceWidthTransitionActiveForElement(element)) return;
         setViewport((previous) => merge(previous, measure(element)));
       });
+    };
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(scheduleResizeMeasure);
       observer.observe(element);
       const content = element.firstElementChild;
       if (content !== null) observer.observe(content);
     }
+    shellElement?.addEventListener(WORKSPACE_SIDE_PANE_TRANSITION_END_EVENT, scheduleResizeMeasure);
+    shellElement?.addEventListener(WORKSPACE_SIDEBAR_RESIZE_END_EVENT, scheduleResizeMeasure);
     return () => {
       element.removeEventListener("scroll", onScroll);
+      shellElement?.removeEventListener(
+        WORKSPACE_SIDE_PANE_TRANSITION_END_EVENT,
+        scheduleResizeMeasure,
+      );
+      shellElement?.removeEventListener(WORKSPACE_SIDEBAR_RESIZE_END_EVENT, scheduleResizeMeasure);
       if (frame !== undefined) cancelAnimationFrame(frame);
+      if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame);
       if (timer !== undefined) clearTimeout(timer);
       observer?.disconnect();
     };

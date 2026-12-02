@@ -34,8 +34,7 @@ import type { WorkflowArtifactSidePaneTab } from "@/lib/workspaceSidePane.js";
 import { useWCodeStoreWithDefault } from "@/store/StoreProvider.js";
 import { resolveTheme, type Theme } from "@/useTheme.js";
 import type { PaneWorkspaceScope } from "@/v4/paneLayoutStore.js";
-import type { SessionLease } from "@/v4/sessionDataLayer.js";
-import { useConversationProjection } from "@/v4/useConversationProjection.js";
+import { useWorkflowRunByRunId } from "@/v4/useConversationProjection.js";
 import { useV4Conversation, V4PaneConversationProvider } from "@/v4/V4ConversationContext.js";
 
 /**
@@ -57,21 +56,12 @@ const WorkflowArtifactContent = memo(function WorkflowArtifactContent({
 }) {
   const { intl } = useWCodeIntl();
   const { layer } = useV4Conversation();
-  const [lease, setLease] = useState<SessionLease | null>(null);
   const theme = useWCodeStoreWithDefault((state) => state.theme, "system");
 
-  // 订阅**父会话**的投影（照 PlanDetail / WorkflowRun 详情页）：产物的新鲜元数据是父会话
-  // 投影的一部分，不是这个面板的本地缓存。
-  useEffect(() => {
-    const nextLease = layer.acquire(tab.parentSessionId);
-    setLease(nextLease);
-    return () => nextLease.release();
-  }, [layer, tab.parentSessionId]);
-  const state = useConversationProjection(lease);
-  const run = useMemo(
-    () => state.snapshot?.workflowRuns?.runs.find((candidate) => candidate.runId === tab.runId),
-    [state.snapshot?.workflowRuns, tab.runId],
-  );
+  // 订阅**父会话**的投影：产物的新鲜元数据是父会话投影的一部分；改为同步租约 + 按 runId 精确订阅（STF08）。
+  const lease = useMemo(() => layer.acquire(tab.parentSessionId), [layer, tab.parentSessionId]);
+  useEffect(() => () => lease.release(), [lease]);
+  const run = useWorkflowRunByRunId(lease.store, tab.runId);
   // run 不在活投影里（冷恢复 / 被 8-run 上限淘汰）⇒ 整份清单走 journal；在场但零产物 ⇒ 空数组。
   const live = run === undefined ? undefined : (run.artifacts ?? EMPTY_SUMMARIES);
   const {
@@ -455,11 +445,14 @@ function ArtifactVersionStepper({
  * 所以一个看板永远不会去读字节，一份 pdf 也永远不会去翻 journal 的 report 行。
  */
 export const WorkflowArtifactSidePane = memo(function WorkflowArtifactSidePane({
+  active = true,
   tab,
   supportsEmbeddedBrowser = true,
   onOpenBrowserUrl,
   onRevealFileInTree,
 }: {
+  /** 当前标签是否处于可见激活态；隐藏或非当前标签时卸下订阅与 DOM（STF08）。 */
+  active?: boolean;
   tab: WorkflowArtifactSidePaneTab;
   supportsEmbeddedBrowser?: boolean;
   /** html 产物的「在浏览器中打开」。 */
@@ -475,6 +468,8 @@ export const WorkflowArtifactSidePane = memo(function WorkflowArtifactSidePane({
     }),
     [tab.remoteSessionId, tab.workspaceIdentity, tab.workspacePath],
   );
+
+  if (!active) return null;
 
   return (
     <V4PaneConversationProvider scope={scope}>

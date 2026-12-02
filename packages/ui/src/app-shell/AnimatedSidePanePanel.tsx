@@ -85,6 +85,7 @@ import {
 } from "@/app-shell/SidePaneTabTrigger.js";
 import { resolveSidePaneTabsOverflow } from "@/app-shell/sidePaneLayout.js";
 import {
+  MIN_PREVIEW_PANE_HEAVY_CONTENT_VISIBLE_INLINE_SIZE_PX,
   resolveAnimatedSidePanePanelLayout,
   resolveOpenTabLauncherItemIds,
   SITES_PLUGIN_ID,
@@ -199,29 +200,34 @@ function readViewportInlineIntersectionSize(element: HTMLElement | null) {
   return Math.max(0, Math.round(visibleRight - visibleLeft));
 }
 
-function useViewportInlineIntersectionSize<TElement extends HTMLElement>(
+// Bugfix（STF08）：原先直接把逐像素可视宽度写入 state，200ms flex-grow 展开动画期间
+// 每帧都会触发整棵 AnimatedSidePanePanel 重渲染（12-24 次/次展开），即使当前根本没有
+// code-viewer / file-manager 标签。这里仅在激活预览标签时启用观察，并按 96px 阈值折叠为布尔态。
+function useViewportInlineWideEnough<TElement extends HTMLElement>(
   elementRef: RefObject<TElement | null>,
   enabled: boolean,
+  minVisibleInlineSizePx: number,
 ) {
-  const [visibleInlineSizePx, setVisibleInlineSizePx] = useState<number | null>(null);
+  const [isWideEnough, setIsWideEnough] = useState<boolean | null>(null);
 
   useEffect(() => {
     if (!enabled || typeof window === "undefined") {
-      setVisibleInlineSizePx(null);
+      setIsWideEnough(null);
       return;
     }
 
     const element = elementRef.current;
     if (!element) {
-      setVisibleInlineSizePx(null);
+      setIsWideEnough(null);
       return;
     }
 
     let frameId: number | null = null;
     const update = () => {
       frameId = null;
-      const next = readViewportInlineIntersectionSize(element);
-      setVisibleInlineSizePx((current) => (current === next ? current : next));
+      const size = readViewportInlineIntersectionSize(element);
+      const next = size === null ? null : size >= minVisibleInlineSizePx;
+      setIsWideEnough((current) => (current === next ? current : next));
     };
     const scheduleUpdate = () => {
       if (frameId !== null) {
@@ -255,9 +261,9 @@ function useViewportInlineIntersectionSize<TElement extends HTMLElement>(
         window.cancelAnimationFrame(frameId);
       }
     };
-  }, [elementRef, enabled]);
+  }, [elementRef, enabled, minVisibleInlineSizePx]);
 
-  return visibleInlineSizePx;
+  return isWideEnough;
 }
 
 function useWindowResizeSettling(enabled: boolean) {
@@ -312,6 +318,7 @@ export function AnimatedSidePanePanel({
   isWindowsDesktop,
   isMacDesktop,
   isVisible,
+  isWidthTransitioning = false,
   sidePaneState,
   recentClosedSidePaneTabs,
   isBrowserOpen,
@@ -402,6 +409,8 @@ export function AnimatedSidePanePanel({
   isWindowsDesktop?: boolean;
   isMacDesktop?: boolean;
   isVisible: boolean;
+  /** 右侧面板正在执行 200ms 展开/收起宽度过渡（由 useAnimatedResizablePanel 提供）。 */
+  isWidthTransitioning?: boolean;
   sidePaneState: WorkspaceSidePaneState | null;
   recentClosedSidePaneTabs: RecentClosedSidePaneTab[];
   isBrowserOpen: boolean;
@@ -548,11 +557,27 @@ export function AnimatedSidePanePanel({
     right: false,
   });
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
-  const sidePaneVisibleInlineSizePx = useViewportInlineIntersectionSize(
+  const hasActivePreviewTab =
+    isVisible &&
+    visibleTabs.some(
+      (tab) =>
+        tab.id === contentActiveTabId &&
+        (tab.type === "code-viewer" || tab.type === "file-manager"),
+    );
+  const isSidePaneWideEnoughForPreview = useViewportInlineWideEnough(
     panelElementRef,
-    hasRenderedSidePane,
+    hasRenderedSidePane && hasActivePreviewTab && !mobileOverlay,
+    MIN_PREVIEW_PANE_HEAVY_CONTENT_VISIBLE_INLINE_SIZE_PX,
   );
-  const isWindowResizeSettling = useWindowResizeSettling(hasRenderedSidePane);
+  const sidePaneVisibleInlineSizePx =
+    isSidePaneWideEnoughForPreview === null
+      ? null
+      : isSidePaneWideEnoughForPreview
+        ? MIN_PREVIEW_PANE_HEAVY_CONTENT_VISIBLE_INLINE_SIZE_PX
+        : 0;
+  const isWindowResizeSettling = useWindowResizeSettling(
+    hasRenderedSidePane && hasActivePreviewTab,
+  );
   const panelLayout = resolveAnimatedSidePanePanelLayout({ mobileOverlay });
   const hasReviewTab = visibleTabs.some((tab) => tab.type === "git");
   const canOpenSelectionSideConversation = shouldOfferSelectionSideConversation({
@@ -1258,6 +1283,8 @@ export function AnimatedSidePanePanel({
                         ) : tab.type === "workflow-run" ? (
                           <WorkflowRunSidePane
                             tab={tab}
+                            active={isVisible && tab.id === contentActiveTabId}
+                            deferHeavyContent={isWidthTransitioning}
                             {...(onOpenWorkflowActorSession === undefined
                               ? {}
                               : { onOpenWorkflowActorSession })}
@@ -1276,12 +1303,15 @@ export function AnimatedSidePanePanel({
                           onOpenWorkflowRun ? (
                             <WorkflowRunDirectorySidePane
                               tab={tab}
+                              active={isVisible && tab.id === contentActiveTabId}
                               onOpenWorkflowRun={onOpenWorkflowRun}
                             />
                           ) : null
                         ) : tab.type === "workflow-actor-session" ? (
                           <WorkflowActorSessionSidePane
                             tab={tab}
+                            active={isVisible && tab.id === contentActiveTabId}
+                            deferHeavyContent={isWidthTransitioning}
                             focused={isVisible && tab.id === contentActiveTabId}
                             onOpenBrowserUrl={onOpenBrowserUrl}
                             onOpenCodeViewer={onOpenCodeViewer}
@@ -1290,6 +1320,7 @@ export function AnimatedSidePanePanel({
                         ) : tab.type === "workflow-workspace" ? (
                           <WorkflowWorkspaceSidePane
                             tab={tab}
+                            active={isVisible && tab.id === contentActiveTabId}
                             focused={isVisible && tab.id === contentActiveTabId}
                             onOpenCodeViewer={onOpenCodeViewer}
                           />
@@ -1298,6 +1329,7 @@ export function AnimatedSidePanePanel({
                           // 不新造第二条定位路径。
                           <WorkflowArtifactSidePane
                             tab={tab}
+                            active={isVisible && tab.id === contentActiveTabId}
                             supportsEmbeddedBrowser={supportsEmbeddedBrowser}
                             onOpenBrowserUrl={onOpenBrowserUrl}
                             {...(onRevealGitFileInTree === undefined

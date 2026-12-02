@@ -1,13 +1,15 @@
 import { useCallback, useRef, useSyncExternalStore } from "react";
-import type { WorkflowRunState } from "@wcode/shared/wcode-protocol-v4";
+import type { ConversationRow, WorkflowRunState } from "@wcode/shared/wcode-protocol-v4";
 import type { WorkflowRunCardSummary } from "@/ToolCallBlocks/shared.js";
-import type {
-  ConversationProjectionStore,
-  ConversationStoreState,
+import {
+  getConversationRowsPartition,
+  type ConversationProjectionStore,
+  type ConversationStoreState,
 } from "@/v4/conversationProjectionStore.js";
 import type { SessionLease } from "@/v4/sessionDataLayer.js";
 import {
   getWorkflowRunsIndex,
+  selectWorkflowJoinRowsInPartition,
   workflowRunPendingQuestionIds,
   workflowRunToCardSummary,
 } from "@/v4/workflowRunCardJoin.js";
@@ -154,6 +156,39 @@ export function useConversationProjectionWithoutWorkflowRuns(
 const selectWorkflowRuns = (
   state: ConversationStoreState,
 ): readonly WorkflowRunState[] | undefined => state.snapshot?.workflowRuns?.runs;
+
+const EMPTY_WORKFLOW_JOIN_ROWS: readonly ConversationRow[] = [];
+
+function isSameRowArray(
+  left: readonly ConversationRow[],
+  right: readonly ConversationRow[],
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+const selectWorkflowJoinRowsFromState = (
+  state: ConversationStoreState,
+): readonly ConversationRow[] => {
+  const rowsWindow = state.snapshot?.rows.window;
+  if (!rowsWindow || rowsWindow.length === 0) return EMPTY_WORKFLOW_JOIN_ROWS;
+  const selected = selectWorkflowJoinRowsInPartition(getConversationRowsPartition(rowsWindow));
+  return selected.length === 0 ? EMPTY_WORKFLOW_JOIN_ROWS : selected;
+};
+
+/**
+ * 订阅与动态工作流图/补全/保存/中枢启动相关的行子集（STF08）：
+ * 普通正文流式帧与其他并发 run 的进度更新均不改变返回值引用，避免详情/脚本侧板整表重扫。
+ */
+export function useWorkflowJoinRows(
+  store: ConversationProjectionStore | null,
+): readonly ConversationRow[] {
+  return useConversationProjectionSelector(store, selectWorkflowJoinRowsFromState, isSameRowArray);
+}
 
 /** 订阅当前会话的 `workflowRuns.runs` 数组（用于状态面板 / 目录页）。 */
 export function useWorkflowRuns(

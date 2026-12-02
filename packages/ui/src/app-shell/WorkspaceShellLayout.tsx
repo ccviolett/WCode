@@ -855,6 +855,7 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
     panelRef: sidePanePanelRef,
     panelElementRef: sidePanePanelElementRef,
     isVisible: isSidePaneVisible,
+    isWidthTransitioning: isSidePaneWidthTransitioning,
   } = useAnimatedResizablePanel({
     // 截图 surface 由 browser-use tab 自己的 fixed 承载层提供尺寸，不能再把整个右侧
     // ResizablePanel 撑开；否则自动化页会闪出空白的 tab 栏，且面板过渡期间 guest surface
@@ -2216,6 +2217,12 @@ const WorkspaceShellLayoutContent = memo(function WorkspaceShellLayoutComponent(
         workspaceMainView === "chat" &&
         isSidePaneOpen &&
         (options.mobileOverlay || isSidePaneVisible)
+      }
+      isWidthTransitioning={
+        !options.mobileOverlay &&
+        !isWebRemoteControlShell &&
+        !isFullView &&
+        isSidePaneWidthTransitioning
       }
       onCloseSidePane={handleToggleSidePane}
       toggleSidePaneShortcutLabel={toggleSidePaneShortcutLabel}

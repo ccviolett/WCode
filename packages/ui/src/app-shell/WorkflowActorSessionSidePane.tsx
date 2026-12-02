@@ -22,6 +22,10 @@ import { useV4Conversation, V4PaneConversationProvider } from "@/v4/V4Conversati
 const MAX_JOURNAL_RECOVERY_PAGES = 20;
 
 interface WorkflowActorSessionSidePaneProps {
+  /** 当前标签是否处于可见激活态；隐藏或非当前标签时卸下只读 SessionPane 与订阅，保留轻量 sessionId 记忆（STF08）。 */
+  active?: boolean;
+  /** 侧栏 200ms 展开过渡中，先预热子会话租约并延后挂载重型 SessionPane，避免抢占动画首帧（STF08）。 */
+  deferHeavyContent?: boolean;
   tab: WorkflowActorSessionSidePaneTab;
   focused: boolean;
   onOpenBrowserUrl?: (url: string) => void;
@@ -72,6 +76,8 @@ function WorkflowActorNotStarted({ queued = false }: { queued?: boolean }) {
  * 也就没有那个停在 error 只等手动 retry 的投影 store。
  */
 const WorkflowActorSessionContent = memo(function WorkflowActorSessionContent({
+  active = true,
+  deferHeavyContent = false,
   tab,
   focused,
   onOpenBrowserUrl,
@@ -86,15 +92,20 @@ const WorkflowActorSessionContent = memo(function WorkflowActorSessionContent({
   // 而失败的 store 会带着 status:"error" 在 SessionDataLayer 的 keep-warm 里活满 30 秒，
   // 门后来放行时的 acquire 直接复用它（refCount++，不再 connect）——那正是本要修掉的死面板。
   // 详情页可以承受晚一帧（它只是先画个空态），这道门不行。
-  const lease = useMemo(() => layer.acquire(tab.parentSessionId), [layer, tab.parentSessionId]);
-  useEffect(() => () => lease.release(), [lease]);
+  // 非激活标签不持有父会话租约，避免后台空转（STF08）。
+  const lease = useMemo(
+    () => (active ? layer.acquire(tab.parentSessionId) : null),
+    [active, layer, tab.parentSessionId],
+  );
+  useEffect(() => () => lease?.release(), [lease]);
+  const parentStore = lease?.store ?? null;
 
   // 按 runId 精确订阅（AC-006）：其他 99 条 run 更新不会触发当前 actor 面板重渲染。
   const hasSnapshot = useConversationProjectionSelector(
-    lease.store,
+    parentStore,
     (state) => state.snapshot !== null,
   );
-  const run = useWorkflowRunByRunId(lease.store, tab.runId);
+  const run = useWorkflowRunByRunId(parentStore, tab.runId);
 
   const slotKey = `${tab.parentSessionId}\0${tab.runId}\0${tab.siteId}\0${tab.ordinal}`;
   // 记住实时投影或 journal 恢复出的 sessionId（AC-003）：
@@ -135,6 +146,7 @@ const WorkflowActorSessionContent = memo(function WorkflowActorSessionContent({
     run !== undefined &&
     (run.status === "completed" || run.status === "errored" || run.status === "stopped");
   const shouldProbeJournal =
+    active &&
     hasSnapshot &&
     rememberedSessionId === undefined &&
     (gate.state === "notStarted" || gate.sessionId === undefined) &&
@@ -205,11 +217,39 @@ const WorkflowActorSessionContent = memo(function WorkflowActorSessionContent({
     workflowRunEvents,
   ]);
 
+  // 200ms 展开动画期间先预热子会话连接（进 SessionDataLayer 30s keep-warm），
+  // 过渡收敛后挂载 SessionPane 即可零延迟命中已到达快照，同时不抢占展开前几帧（STF08）。
+  const prewarmSessionId =
+    active && deferHeavyContent && gate.state !== "notStarted" ? gate.sessionId : undefined;
+  useEffect(() => {
+    if (prewarmSessionId === undefined) return;
+    const childLease = layer.acquire(prewarmSessionId);
+    return () => childLease.release();
+  }, [layer, prewarmSessionId]);
+
+  if (!active) {
+    return null;
+  }
+
   // `unknown` 与 `started` 都照旧订阅：前者是 run 被淘汰 / 冷恢复后的常态，直接订阅是
   // transcript 唯一的路，真失败时既有的 error + 手动 retry 面板原样保留。没有会话 id 的
   // 槽位（未启动的药丸开的 tab）只能占位——门读实时投影并在离场/裁剪时由 journal 自愈。
   if (gate.state === "notStarted" || gate.sessionId === undefined) {
     return <WorkflowActorNotStarted queued={gate.queued === true} />;
+  }
+
+  if (deferHeavyContent) {
+    return (
+      <div
+        aria-hidden="true"
+        className="flex h-full flex-col gap-3 bg-background px-5 py-5"
+        data-testid="workflow-actor-transition-placeholder"
+      >
+        <div className="h-5 w-1/3 rounded-md bg-surface" />
+        <div className="h-16 w-full rounded-lg bg-surface" />
+        <div className="h-24 w-5/6 rounded-lg bg-surface" />
+      </div>
+    );
   }
 
   return (
@@ -245,6 +285,8 @@ const WorkflowActorSessionContent = memo(function WorkflowActorSessionContent({
  *   订阅一条与它无关的会话。
  */
 export const WorkflowActorSessionSidePane = memo(function WorkflowActorSessionSidePane({
+  active = true,
+  deferHeavyContent = false,
   tab,
   focused,
   onOpenBrowserUrl,
@@ -263,6 +305,8 @@ export const WorkflowActorSessionSidePane = memo(function WorkflowActorSessionSi
   return (
     <V4PaneConversationProvider scope={scope}>
       <WorkflowActorSessionContent
+        active={active}
+        deferHeavyContent={deferHeavyContent}
         tab={tab}
         focused={focused}
         onOpenBrowserUrl={onOpenBrowserUrl}

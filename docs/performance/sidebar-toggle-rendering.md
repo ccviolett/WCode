@@ -129,3 +129,40 @@ macOS Electron、生产 renderer、1400 × 900、浅色中文、真实 shell 中
 - 1200px 英文浅色 / 390px 中文深色的共享 Side Pane 浏览器验收通过；日志及截图保存在修改后目录的 `mobile-browser/`。手机路径使用服务夹具，不能代表真实设备远控。
 
 未验证原生 Windows/Linux、真实手机远控、真实流式长会话，以及 Office 等重型内容首次解析的帧率。这些历史结果不覆盖恢复后的尺寸动画，也不代表各工具自身的初始化成本已消除。交互回归状态以 [覆盖矩阵](../testing/side-pane-tabs-e2e-coverage-matrix.md) 为准。
+
+## 高并发工作流侧栏展开与只读 Tab 渲染边界（STF08）
+
+在单会话并发运行 20–100 条动态工作流时，从对话区点击工作流卡或子代理药丸展开右侧 Side Pane，仍必须完整保留既有的 200ms `ease-out` `flex-grow + opacity` 连续过渡、`--side-pane-content-width` 内容稳宽，以及主时间线的实时测高与防跳动提交屏障；在此基础上消除动画期间与多 Tab 累积带来的多余主线程工作：
+
+```text
+点击工作流卡 / 子代理药丸 → useAppPanels（唯一开关与 tab 所有者）
+                                  ↓
+                  useAnimatedResizablePanel（唯一宽度过渡生命周期所有者）
+                    ├─ 发起 200ms flex-grow 过渡（CSSTransition.finished 决定收敛，不用超时）
+                    ├─ 过渡期间：
+                    │   ├─ AnimatedSidePanePanel：预览宽度观察仅在激活 code-viewer/file-manager 时启用，
+                    │   │   且按 96px 阈值折叠为布尔态（避免过渡每帧触发整棵侧栏重渲染）
+                    │   ├─ 左侧 WorkflowTimeline（useTimelineViewport）与 VirtualizedWorkflowDigestList：
+                    │   │   未溢出且 scrollLeft === 0 时跳过无意义宽度状态写入，ResizeObserver 按 rAF 合并
+                    │   └─ 只读工作流重体（WorkflowActorSessionSidePane 嵌套 SessionPane /
+                    │       WorkflowRunSidePane 阶段清单）：预热父/子会话租约，在宽度过渡收敛后再挂载重体；
+                    │       侧栏已开直接切 tab、手机抽屉、完整视图及系统减少动画时 0ms 立即挂载
+                    └─ 收敛后：保留全部既有交互、热缓存瞬间恢复
+```
+
+实现与归属约束：
+
+- **单一过渡生命周期所有者**：`useAnimatedResizablePanel` 通过 `open` 与最近已收敛的 `widthSettledOpen` 状态差值在首帧即同步表达 `isWidthTransitioning`，并由真实的 `CSSTransition.finished` 回调收敛（非 `animateWidth`、`prefers-reduced-motion: reduce`、无面板实例或零动画帧时立即收敛）。不新增第二套业务开关状态，也不引入定时猜测。
+- **预览宽度观察收口**：`AnimatedSidePanePanel` 对 `panelElementRef` 的可视宽度观察只服务于 `code-viewer` / `file-manager` 的 96px 重内容门控；仅当此类标签处于可见且激活态时挂载观察器，且仅在跨越 96px 阈值时更新状态，不随过渡每一像素重渲染整棵侧栏。
+- **只读工作流侧板精确订阅与非激活静默**：
+  - `WorkflowRunSidePane`、`WorkflowWorkspaceSidePane`、`WorkflowArtifactSidePane` 均使用同步父会话租约 + 按 `runId` 精确 selector + 分区缓存的 `useWorkflowJoinRows`，不因其他并发工作流的进度事件或无关正文流式帧重渲染或全表重扫 `rows.window`。
+  - 只读工作流类 Tab（`workflow-run`、`workflow-actor-session`、`workflow-workspace`、`workflow-directory`、`workflow-artifact`）在侧栏收起或非当前激活 Tab 时，停止投影订阅并卸下重体 DOM（保留 `WorkflowActorSessionSidePane` 的 `resolvedSession` 轻量记忆与 `SessionDataLayer` 30s keep-warm 缓存）；Browser、Terminal、辅助对话、插件面板等有状态 Tab 的既有后台保活契约不变。
+- **左侧工作流时间线 ResizeObserver 合并与过渡期静默**：
+  - `useAnimatedResizablePanel` 在 200ms `flex-grow` 宽度过渡期间经 `workspaceSidebarResizeState` 在工作区 shell 挂 `data-workspace-side-pane-transitioning="true"`，并在 `CSSTransition.finished` 或清理时卸载属性并派发 `wcode:workspace-side-pane-transition-end`（按引用计数防快速反向误清）。
+  - `useTimelineViewport` 在未溢出且未滚动（`clientWidth > 0 && scrollLeft === 0 && scrollWidth <= clientWidth`）区间内保持上次视口对象引用不变，并将 `ResizeObserver` 测量合并到 `requestAnimationFrame`；在右侧边栏 200ms 宽度过渡或左侧栏拖拽期间跳过逐帧状态回写（保留原生 `overflow-x` 裁切，卡片高度不受影响），待过渡/拖拽结束事件到达后一次性精准测量更新边檐折灯与滚动条。
+  - `WorkflowCardHeader` 内置 `@container/wf-card-header`：桌面常规卡片宽度（`>= 420px`）保持单行 `flex-nowrap`，让名称与右侧 `detail` 按 `min-w-0 truncate` 平滑缩短而不提前折成两行跳高；仅在 `< 420px` 窄屏（手机 / 分享窄页）保留 `flex-wrap`。
+  - `VirtualizedWorkflowDigestList` 按图模型计算每张卡片的 `estimateSize`（命中 `sharedTimelineModel` 缓存，消除 `172px` 固定估算造成的滚屏跳高），并将 `scrollMargin` 的 3 层容器 `ResizeObserver` 按 `requestAnimationFrame` 合并且避让侧栏 200ms 宽度过渡（过渡结束后补齐一次对齐），防止单帧内 `ResizeObserver loop` 告警与内外虚拟器级联抖动。
+
+| ID    | Setup / Action                                                                                    | Assertions                                                                                                                                                                                                                                                                                   |
+| ----- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| STF08 | 单会话并发运行工作流期间，点击工作流卡与子代理药丸展开/切换右侧边栏，并累积打开多个只读工作流 Tab | 保留 200ms 连续宽度过渡与 `--side-pane-content-width`；过渡期间无 `ResizeObserver loop` 错误、侧栏不逐像素重渲染、左侧溢出工作流卡不逐帧重算边檐/遮罩且桌面宽度表头不折行跳高；非激活只读工作流/子代理 Tab 不保持重体 DOM 与跨 run 订阅；切换回已有 Tab 可正常展示；减少动画与手机抽屉无延迟 |
