@@ -128,10 +128,16 @@ function main() {
 
   try {
     // 1. 仅用 git archive 导出源树，不触碰工作区与索引。
-    const archive = spawnSync("git", ["archive", sourceCommit], {
-      cwd: repoRoot,
-      maxBuffer: 512 * 1024 * 1024,
-    });
+    // 修复原因：Windows 默认 core.autocrlf=true 会令 git archive 输出 CRLF，
+    // 导致 transform.mjs 按 LF 编写的正则漏匹配并引入跨平台换行漂移；此处显式固定 LF。
+    const archive = spawnSync(
+      "git",
+      ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", sourceCommit],
+      {
+        cwd: repoRoot,
+        maxBuffer: 512 * 1024 * 1024,
+      },
+    );
     if (archive.status !== 0) {
       throw new Error(`git archive failed: ${archive.stderr?.toString()}`);
     }
@@ -148,6 +154,7 @@ function main() {
     let keptCount = 0;
     let droppedCount = 0;
     let transformedCount = 0;
+    const executableTargetPaths = [];
 
     for (const entry of treeEntries) {
       const tab = entry.indexOf("\t");
@@ -180,6 +187,7 @@ function main() {
 
       if (mode === "100755") {
         chmodSync(dstAbs, 0o755);
+        executableTargetPaths.push(targetRelPath);
       }
       keptCount += 1;
     }
@@ -187,7 +195,28 @@ function main() {
     const indexEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex };
 
     // 3. 写入第一遍树，并用真实 blob sha 刷新 scripts/architecture/upstream-snapshot.json。
-    git(["--git-dir", gitDir, "--work-tree", outDir, "add", "-A"], { env: indexEnv });
+    // 修复原因：Windows 下 core.filemode=false 使 chmodSync 不会写入 100755，须用 update-index --chmod=+x
+    // 显式还原上游可执行位，并禁用 autocrlf 保证树对象跨平台逐字节一致。
+    git(
+      ["-c", "core.autocrlf=false", "--git-dir", gitDir, "--work-tree", outDir, "add", "-A"],
+      { env: indexEnv },
+    );
+    if (executableTargetPaths.length > 0) {
+      const chunkSize = 200;
+      for (let i = 0; i < executableTargetPaths.length; i += chunkSize) {
+        git(
+          [
+            "--git-dir",
+            gitDir,
+            "update-index",
+            "--chmod=+x",
+            "--",
+            ...executableTargetPaths.slice(i, i + chunkSize),
+          ],
+          { env: indexEnv },
+        );
+      }
+    }
     const prelimTree = git(["--git-dir", gitDir, "write-tree"], { env: indexEnv }).trim();
     const snapshotAbs = join(outDir, "scripts/architecture/upstream-snapshot.json");
     mkdirSync(dirname(snapshotAbs), { recursive: true });
@@ -195,6 +224,8 @@ function main() {
 
     git(
       [
+        "-c",
+        "core.autocrlf=false",
         "--git-dir",
         gitDir,
         "--work-tree",

@@ -44,6 +44,7 @@ const DROPPED_EXACT_PATHS = new Set([
   "scripts/dev-desktop-remote-prod.mjs",
   "scripts/dev-web-remote-control-desktop.mjs",
   "scripts/doctor-macos-release-app.sh",
+  "scripts/run-macos-stapler.sh",
   "scripts/stage-credential-keyring.mjs",
   "scripts/stage-dev-cua-plugin-runtime.mjs",
   "scripts/test-desktop-e2e-container.sh",

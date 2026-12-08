@@ -14,6 +14,7 @@ test("shouldDropUpstreamPath drops Electron desktop & remote-control paths but k
   assert.equal(shouldDropUpstreamPath("packages/web/src/web-remote-control/index.ts"), true);
   assert.equal(shouldDropUpstreamPath("patches/@arms__rum-electron@0.0.3.patch"), true);
   assert.equal(shouldDropUpstreamPath("scripts/dev-desktop-env.mjs"), true);
+  assert.equal(shouldDropUpstreamPath("scripts/run-macos-stapler.sh"), true);
 
   // 必须保留上游全部非桌面新能力
   assert.equal(
