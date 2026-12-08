@@ -184,6 +184,7 @@ describe("official command endpoint", () => {
         "X-Bigmodel-Authorization": "Bearer forged",
         "X-WCode-App-Version": "0.0.1",
         "X-Wcode-Plan": "max",
+        "X-Wcode-Session-Id": "forged",
       },
       method: "PUT",
     });
@@ -205,6 +206,7 @@ describe("official command endpoint", () => {
     expect(seen!.headers["transfer-encoding"]).toBeUndefined();
     expect(seen!.headers.cookie).toBeUndefined();
     expect(seen!.headers["x-wcode-plan"]).toBeUndefined();
+    expect(seen!.headers["x-wcode-session-id"]).toBe("session-a");
     expect(seen!.body.equals(pkg)).toBe(true);
   });
 

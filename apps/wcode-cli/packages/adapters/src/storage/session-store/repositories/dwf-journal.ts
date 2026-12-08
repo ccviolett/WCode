@@ -148,7 +148,8 @@ const LIST_NON_TERMINAL_RUNS_SQL = `
 `;
 const ACTIVITY_HISTORY_RUNS_SQL = `
   select r.id as runId, r.status,
-    coalesce((select max(e.sequence) from dwf_event e where e.run_id = r.id), -1) as sequence
+    coalesce((select max(e.sequence) from dwf_event e where e.run_id = r.id), -1) as sequence,
+    (select e.time_created from dwf_event e where e.run_id = r.id and e.type = 'run-settled' order by e.sequence desc limit 1) as settledAt
   from dwf_run r where r.parent_session_id = ?
 `;
 const ACTIVITY_HISTORY_CHILDREN_SQL = `
@@ -507,11 +508,9 @@ class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQuer
     parentSessionId: string,
   ): import("@wcode/contracts").DynamicWorkflowActivityHistory {
     this.flushPendingWrites();
-    const runs = this.prepare(ACTIVITY_HISTORY_RUNS_SQL).all(parentSessionId) as Array<{
-      runId: string;
-      status: string;
-      sequence: number;
-    }>;
+    const runs = this.prepare(ACTIVITY_HISTORY_RUNS_SQL).all(
+      parentSessionId,
+    ) as import("@wcode/contracts").DynamicWorkflowActivityHistory["runs"];
     const children = this.prepare(ACTIVITY_HISTORY_CHILDREN_SQL).all(parentSessionId) as Array<{
       sessionId: string;
     }>;

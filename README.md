@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  基于 <a href="https://github.com/zai-org/ZCode">zai-org/ZCode</a>（<code>v4.0.0</code>）派生的纯 Web、独立 Server 与 Agent CLI/TUI 轻量化分支
+  基于 <a href="https://github.com/zai-org/ZCode">zai-org/ZCode</a>（<code>v4.2.0</code>）派生的纯 Web、独立 Server 与 Agent CLI/TUI 轻量化分支
 </p>
 
 ---

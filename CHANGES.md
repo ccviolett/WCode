@@ -8,8 +8,8 @@
 | 项         | 值                                                                |
 | ---------- | ----------------------------------------------------------------- |
 | 上游项目   | [zai-org/ZCode](https://github.com/zai-org/ZCode)                 |
-| 上游版本   | v4.0.0（`package.json` version `4.0.0`）                          |
-| 基线提交   | `a4b44451`（`chore: sync ZCode source v4.0.0`）                   |
+| 上游版本   | v4.2.0（`package.json` version `4.2.0`）                          |
+| 基线提交   | `82a618d4`（`chore: sync ZCode source v4.2.0`）                   |
 | 许可证     | Apache License 2.0（见 [LICENSE](LICENSE)），本分支沿用同一许可证 |
 | 本分支名称 | WCode                                                             |
 

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  A lightweight Web-only, standalone Server, and Agent CLI/TUI fork of <a href="https://github.com/zai-org/ZCode">zai-org/ZCode</a> (<code>v4.0.0</code>)
+  A lightweight Web-only, standalone Server, and Agent CLI/TUI fork of <a href="https://github.com/zai-org/ZCode">zai-org/ZCode</a> (<code>v4.2.0</code>)
 </p>
 
 ---
