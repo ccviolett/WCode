@@ -3,6 +3,10 @@ import {
   findAssistantDirectivePrefixStart,
   findMarkdownCodeRanges,
   findUnclosedAssistantDirectiveStart,
+  MODEL_TOLERANT_DIRECTIVE_NAMES,
+  MODEL_TOLERANT_DIRECTIVE_PREFIX_OPTIONS,
+  MODEL_TOLERANT_DIRECTIVE_SYNTAX,
+  WCODE_FILE_CITATION_DIRECTIVE_NAME,
 } from "@/lib/assistantDirectiveParser.js";
 
 export type WCodeFileCitationPreviewKind = "docx" | "xlsx" | "pptx" | "pdf" | "video" | "audio";
@@ -55,19 +59,12 @@ const PREVIEW_EXTENSION_TO_KIND: Readonly<Record<string, WCodeFileCitationPrevie
   ".webm": "video",
   ".weba": "audio",
 };
-const WCODE_FILE_CITATION_DIRECTIVE_NAME = "wcode-file-citation";
-const WCODE_FILE_CITATION_SINGLE_COLON_PREFIX_LENGTH = ":wcode".length;
-const WCODE_FILE_CITATION_SYNTAX = {
-  allowSingleColon: true,
-  allowSmartQuotes: true,
-  allowTripleColon: true,
-} as const;
 
 export function extractWCodeFileCitationDirectives(content: string): WCodeFileCitationDirective[] {
   return extractAssistantDirectives(
     content,
     WCODE_FILE_CITATION_DIRECTIVE_NAME,
-    WCODE_FILE_CITATION_SYNTAX,
+    MODEL_TOLERANT_DIRECTIVE_SYNTAX,
   ).map((directive) => ({
     start: directive.start,
     end: directive.end,
@@ -111,18 +108,14 @@ export function projectWCodeFileCitations(
     content,
     WCODE_FILE_CITATION_DIRECTIVE_NAME,
     protectedRanges,
-    WCODE_FILE_CITATION_SYNTAX,
+    MODEL_TOLERANT_DIRECTIVE_SYNTAX,
   );
   if (unclosedStart === null) {
     const prefixStart = findAssistantDirectivePrefixStart(
       content,
-      ["code-comment", WCODE_FILE_CITATION_DIRECTIVE_NAME],
+      MODEL_TOLERANT_DIRECTIVE_NAMES,
       protectedRanges,
-      {
-        minimumSingleColonPrefixLength: WCODE_FILE_CITATION_SINGLE_COLON_PREFIX_LENGTH,
-        singleColonDirectiveNames: [WCODE_FILE_CITATION_DIRECTIVE_NAME],
-        tripleColonDirectiveNames: [WCODE_FILE_CITATION_DIRECTIVE_NAME],
-      },
+      MODEL_TOLERANT_DIRECTIVE_PREFIX_OPTIONS,
     );
     return prefixStart === null
       ? { visibleText: content }

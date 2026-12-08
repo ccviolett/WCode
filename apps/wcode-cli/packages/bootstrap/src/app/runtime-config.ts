@@ -2,7 +2,7 @@ import type { ConfigResult } from "@wcode/adapters/config";
 import { GEN_UI_OUTPUT_ROOT_ENV } from "@wcode/shared/node";
 import { resolveInitialModelSelection, type ModelSelectionOptions } from "@wcode/provider";
 import { resolveBashTimeoutPolicy, type AgentProfile, type AgentRuntimeConfig } from "@wcode/core";
-import { type BuiltInSubagentModelSelectionOverrides } from "@wcode/shared";
+import type { BuiltInSubagentModelSelectionOverrides, BuiltInSubagentName } from "@wcode/shared";
 import {
   type CollaborationMode,
   type HookConfigSource,
@@ -36,6 +36,7 @@ export function resolveAppRuntimeConfig(input: {
   persistedMode?: CollaborationMode;
   mcpConfiguration: Partial<McpConfigurationSnapshot>;
   builtInSubagentModelSelectionOverrides?: BuiltInSubagentModelSelectionOverrides;
+  builtInSubagentModelInheritParent?: readonly BuiltInSubagentName[];
   pluginHooks?: Partial<Record<HookEventName, HookMatcherConfig[]>>;
   pluginRuntimeFeatures?: AgentRuntimeConfig["runtimeFeatures"];
   subagentOutputRootDir: string;
@@ -155,6 +156,11 @@ export function resolveAppRuntimeConfig(input: {
         ...(input.builtInSubagentModelSelectionOverrides ?? {}),
         ...runtimeBuiltInModelSelectionOverrides,
       },
+      // 启动配置显式传入的覆盖优先：已被显式覆盖的 agent 不再「跟随主模型」。
+      builtInModelInheritParent: [
+        ...(input.builtInSubagentModelInheritParent ?? []),
+        ...(options.runtimeConfig?.subagents?.builtInModelInheritParent ?? []),
+      ].filter((name) => !runtimeBuiltInModelSelectionOverrides[name]),
       profiles: [...(options.runtimeConfig?.subagents?.profiles ?? []), ...subagentProfiles],
     },
     memory: {

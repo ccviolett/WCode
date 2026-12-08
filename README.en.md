@@ -15,7 +15,9 @@ WCode is an AI coding workspace with desktop, browser, and terminal interfaces. 
 
 ## Updates
 
-- **2026-11-23**: Updated to WCode v4.0.0.
+- **2026-12-07**: Updated to WCode v4.2.0.
+- 2026-12-07: Updated to WCode v4.1.2.
+- 2026-11-23: Updated to WCode v4.0.0.
 - 2026-11-12: Updated to WCode v3.18.2.
 - 2026-11-12: Updated to WCode v3.18.1.
 - 2026-11-11: Updated to WCode v3.18.0.
