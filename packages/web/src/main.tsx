@@ -6,6 +6,8 @@
 import "core-js/stable/array/to-sorted";
 import "core-js/stable/array/to-reversed";
 import "core-js/stable/object/group-by";
+// 非安全上下文补 crypto.randomUUID；必须早于任何会生成 id 的业务模块。
+import "#src/platform/webCryptoRandomUuid.js";
 import { createWebPlatform, type WebRemoteControlHostClient } from "#src/platform/index.js";
 import {
   matchesWebRemoteControlRoutePath,
