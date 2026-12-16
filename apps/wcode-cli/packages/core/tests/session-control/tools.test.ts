@@ -1,3 +1,6 @@
+import { type PermissionBrokerRequest, createToolCallId } from "@wcode/contracts";
+import { createToolExecutor } from "../../src/tool/executor.js";
+import { PermissionService } from "../../src/permission/service.js";
 import { describe, expect, it, vi } from "vitest";
 import { createToolRegistry, registerBuiltInTools } from "../../src/tool/index.js";
 import { isDynamicWorkflowToolName } from "../../src/tool/handlers/index.js";
@@ -417,3 +420,81 @@ describe("session control production tools", () => {
     ).toContain("permissions");
   });
 });
+
+describe("CreateSession permission snapshot", () => {
+  it("仅传递执行器批准的快照", async () => {
+    const createSession = vi.fn().mockRejectedValue(new Error("reached port"));
+    const ctx = context({ createSession });
+    const input = { prompt: "start", inheritPermissions: true };
+    const tool = entry("CreateSession");
+    const permissionSnapshot = { mode: "yolo" as const, workflow: true };
+    await expect(tool.handler({ ...input, permissionSnapshot }, ctx)).rejects.toThrow();
+    await expect(tool.handler(input, ctx)).rejects.toThrow();
+    expect(createSession).not.toHaveBeenCalled();
+    await expect(tool.handler(input, { ...ctx, permissionSnapshot })).rejects.toThrow(
+      "reached port",
+    );
+    expect(createSession.mock.calls[0]?.[1]).toEqual({
+      ...input,
+      requestId: "tool-1",
+      permissionSnapshot,
+    });
+  });
+});
+
+it.each(["allow", "deny", "modify"] as const)(
+  "CreateSession in yolo requires unchanged user approval: %s",
+  async (decision) => {
+    const registry = createToolRegistry();
+    registry.register(entry("CreateSession"));
+    const service = new PermissionService();
+    service.grantSessionPermission([
+      { type: "addRules", behavior: "allow", rules: [{ toolName: "CreateWorkflow" }] },
+    ]);
+    const createSession = vi.fn().mockResolvedValue({
+      requestId: "snapshot",
+      creation: "unknown",
+      delivery: "unknown",
+      firstInput: "unknown",
+    });
+    const ask = vi.fn(async (_request: PermissionBrokerRequest) => ({
+      decision,
+      resolvedAt: new Date(),
+      ...(decision === "modify"
+        ? { modifiedInput: { prompt: "changed", inheritPermissions: true } }
+        : {}),
+    }));
+    const hooks = vi.fn(async () => ({
+      additionalContexts: [],
+      permissionBehavior: "allow" as const,
+    }));
+    const executor = createToolExecutor({
+      registry,
+      getMode: () => "yolo",
+      getWorkingDirectory: () => "/workspace",
+      sessionId: context({}).sessionId,
+      sessionControl: context({ createSession }).sessionControl,
+      permissionService: service,
+      permissionBroker: { requestPermission: ask },
+      hookRunner: { run: hooks },
+      emitEvent: async () => {},
+    });
+    const result = await executor.execute({
+      id: createToolCallId("snapshot"),
+      name: "CreateSession",
+      input: { prompt: "go", inheritPermissions: true },
+    });
+    if (decision === "allow") expect(result.error).toBeUndefined();
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(ask.mock.calls[0]?.[0]).toMatchObject({
+      approvalMode: "user-once",
+      optionsPolicy: "no-always-allow",
+      reason: expect.stringContaining("CreateWorkflow"),
+    });
+    expect(createSession).toHaveBeenCalledTimes(decision === "allow" ? 1 : 0);
+    if (decision === "allow")
+      expect(createSession.mock.calls[0]?.[1]).toMatchObject({
+        permissionSnapshot: { mode: "yolo", workflow: true },
+      });
+  },
+);

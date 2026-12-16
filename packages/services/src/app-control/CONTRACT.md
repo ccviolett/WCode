@@ -6,7 +6,7 @@ App 工具通过专用 appControl 反向 RPC 调用纯核心。Host 从活跃 CL
 
 两个列表返回 `searchScope: { scopes, unavailableSources }`：前者是实际成功查询范围，后者只含稳定来源 ID 与安全原因码。来源失败不能静默当作无会话；默认查询涵盖当前可发现范围，显式 project/workspace 仅收窄，workspace 仍只列未归类行。标题 query 为大小写归一的子串匹配，不查正文。跨操作范围的会话 `availableActions=[]`；发现结果不会扩大正文、执行、组织或导航权限。
 
-Project/Task/Controller 是项目与组织态 owner；CLI 是标题、正文和执行 owner。执行只调用已有 V4 命令准入，不直接写 CLI 数据库，不新增输入队列。新建明确使用普通 build 权限，不继承调用会话 bypass。create 的首条输入必须带完整、经 Provider View 验证的模型配置；Provider 最终门禁继续属于 Agent service。
+Project/Task/Controller 是项目与组织态 owner；CLI 是标题、正文和执行 owner。执行只调用已有 V4 命令准入，不直接写 CLI 数据库，不新增输入队列。新建默认 build。仅同源同工作区会话可通过逐次审批的 CreateSession 快照覆盖模式，并由可信连接携带已有的 CreateWorkflow 会话许可。旧运行时拒绝快照。create 的首条输入必须带完整、经 Provider View 验证的模型配置；Provider 最终门禁继续属于 Agent service。
 
 读取元信息不启动运行时、不导航、不标已读；summary 只用 existing-only session/read 与 session/events 读取活跃轮及其真实 foregroundExecutionId，无证据时不暴露 interrupt 动作。正文调用 session/messages 只读接口。wait 只根据同 sourceCommandId 的 turnHeader、queue 与 activeWorks 事实判断，使用独立连接订阅，不替换桌面 continuous 或手机 replayable 订阅。订阅先挂 listener 缓冲，再消费 ACK 指定代际的首帧和连续增量；断连、epoch 变化、缺口或取消释放订阅，不停止任务。
 

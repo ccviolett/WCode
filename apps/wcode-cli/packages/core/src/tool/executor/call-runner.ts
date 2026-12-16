@@ -596,6 +596,7 @@ async function executeToolCallImpl(
         workflowEscalatePort: deps.workflowEscalatePort,
         webSearchBudget: deps.webSearchBudget,
         artifactStore: deps.artifactStore,
+        permissionSnapshot: permissionResult.permissionSnapshot,
         sessionControl: deps.sessionControl,
         automationPort: deps.automationPort,
         offPeakPort: deps.offPeakPort,

@@ -990,6 +990,7 @@ export class WCodeProtocolAgentServer {
           worktreeCwd: true,
           // 认识 {kind:"extension"} 输入来源（sendText / createSession.firstInput）。旧 CLI 会拒绝或
           // 静默剥掉它，Host 据此决定能否代扩展发消息（docs/design/v2/conversation-input-source.md §7）。
+          sessionPermissionSnapshot: true,
           extensionInputSource: true,
           // 对话引用的 comment / agent 字段会进入模型输入（选区批注）；旧 CLI 会静默剥掉。
           conversationQuoteComment: true,

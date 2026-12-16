@@ -262,7 +262,18 @@ function createEntry(kind: "cli" | "app", definition: Definition): ToolEntry {
       context.abortSignal.throwIfAborted();
       const tool = modelFacing(definition.input);
       const raw = tool.parse(input);
-      const parsed = needsRequestId(tool) ? withRequestId(raw, context) : raw;
+      let parsed = needsRequestId(tool) ? withRequestId(raw, context) : raw;
+      if (
+        definition.method === "createSession" &&
+        (parsed as { inheritPermissions?: boolean }).inheritPermissions
+      ) {
+        if (!context.permissionSnapshot)
+          throw new schemas.SessionControlError(
+            "forbidden",
+            "Permission snapshot requires explicit approval",
+          );
+        parsed = { ...(parsed as object), permissionSnapshot: context.permissionSnapshot };
+      }
       // 此表只包含静态声明的有限方法；schema 与 facade 均来自核心公共契约，不读存储或选择另一 surface。
       const method = (
         binding.control as unknown as Record<

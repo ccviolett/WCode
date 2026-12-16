@@ -1,5 +1,7 @@
 import { z } from "zod";
 import {
+  inheritPermissionsSchema,
+  permissionSnapshotSchema,
   atMessageSchema,
   executionIdSchema,
   withRequestIdentity,
@@ -72,12 +74,16 @@ export const appCreateSessionInputSchema = withRequestIdentity(
     project: appProjectRefSchema.describe(
       "A project from ListProjects, replayed exactly as that result returned it.",
     ),
+    inheritPermissions: inheritPermissionsSchema,
     prompt: promptSchema,
     model: appModelSchema.optional(),
     requestId: requestIdSchema,
   },
   // mode 只给客户端（扩展，docs/plugins/extension-host.md §17.12）：只进端口，不进工具面；会话类带它由 App owner 拒绝。
-  { mode: appClientSessionModeSchema.optional() },
+  {
+    mode: appClientSessionModeSchema.optional(),
+    permissionSnapshot: permissionSnapshotSchema.optional(),
+  },
 );
 export const appForkSessionInputSchema = withSessionTarget(appSessionRefSchema, {
   atMessage: atMessageSchema,

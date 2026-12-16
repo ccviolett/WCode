@@ -259,12 +259,17 @@ export function createAppExecutionPorts(
     target: { workspacePath: string; workspaceIdentity?: string },
     envelope: CommandEnvelope,
     projectId?: string | null,
+    inheritedWorkflowPermission?: boolean,
   ) {
     const binding = getAppControlBinding(context);
     return deps.agent.sendConversationCommandV4(
       withTrustedWCodeAgentV4Connection(
         { ...target, ...(projectId !== undefined ? { projectId } : {}), envelope },
-        { connectionId: binding.connectionId, clientMode: "desktop-continuous" },
+        {
+          connectionId: binding.connectionId,
+          clientMode: "desktop-continuous",
+          inheritedWorkflowPermission,
+        },
       ),
     );
   }
@@ -382,14 +387,29 @@ export function createAppExecutionPorts(
           "unavailable",
           "Remote creation requires a trusted workspace identity",
         );
-      // 新根会话使用普通 build 权限，不从 actor 的 yolo/bypass 复制。完整 Submission 在首发前固定。
+      const snapshot = input.permissionSnapshot;
+      if (Boolean(snapshot) !== Boolean(input.inheritPermissions))
+        throw new SessionControlError("forbidden", "Missing or unsolicited snapshot");
+      if (snapshot) {
+        if (
+          context.caller === "client" ||
+          context.rootSession.sourceServerId !== deps.sourceServerId ||
+          (input.project.sourceServerId ?? deps.sourceServerId) !== deps.sourceServerId ||
+          (context.rootSession.workspaceIdentity?.trim() || context.rootSession.workspacePath) !==
+            (directories.workspaceIdentity?.trim() || directories.workspacePath)
+        )
+          throw new SessionControlError(
+            "forbidden",
+            "Permission inheritance requires the same source and workspace",
+          );
+      }
       // 客户端类（扩展）可以指定新会话的权限模式（docs/plugins/extension-host.md §17.12）：完全访问的授权由网关在
       // 进入 facade 前检查；会话类的工具面没有这个字段，端口上收到即拒绝。
       if (input.mode && context.caller !== "client")
         throw new SessionControlError("invalid_input", "Only client callers can choose a mode");
       const submission = {
         modelSelection: await resolveModelSelection(deps.models, input.model),
-        mode: input.mode ?? ("build" as const),
+        mode: snapshot?.mode ?? input.mode ?? ("build" as const),
         planEnabled: false,
       };
       // 客户端类（扩展）的首条输入带它的来源（§17.8）；会话类沿用原行为。
@@ -420,7 +440,13 @@ export function createAppExecutionPorts(
       await assertDispatchable(context, grant);
       let ack: CommandAck;
       try {
-        ack = await command(context, directories, request, input.project.projectId);
+        ack = await command(
+          context,
+          directories,
+          request,
+          input.project.projectId,
+          snapshot?.workflow,
+        );
       } catch (error) {
         if (error instanceof SessionControlError) throw error;
         const session = await createdSession().catch(() => undefined);

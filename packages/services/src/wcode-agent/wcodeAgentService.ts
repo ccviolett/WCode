@@ -1723,6 +1723,7 @@ export function createWCodeAgentService(
    * 在 runtime/capabilities 中声明 extensionInputSource 的 CLI 连接
    * （apps/wcode-cli/docs/design/v2/conversation-input-source.md §7）。
    */
+  const permissionSnapshotClients = new WeakSet<WCodeProtocolClient>();
   const extensionInputSourceClients = new WeakSet<WCodeProtocolClient>();
   /** 在 runtime/capabilities 中声明 conversationQuoteComment 的 CLI 连接（选区批注）。 */
   const conversationQuoteCommentClients = new WeakSet<WCodeProtocolClient>();
@@ -4156,6 +4157,7 @@ export function createWCodeAgentService(
         // 扩展来源只发给声明该能力的 CLI：旧 CLI 对 sendText 整条拒绝，对 createSession.firstInput
         // 静默剥掉来源，消息会被当成用户亲自输入。
         if (capabilities.extensionInputSource === true) extensionInputSourceClients.add(client);
+        if (capabilities.sessionPermissionSnapshot === true) permissionSnapshotClients.add(client);
         // 旧 CLI 会静默剥掉引用上的 comment / agent：用户看到批注而模型收不到，入口只对声明者开放。
         if (capabilities.conversationQuoteComment === true) {
           conversationQuoteCommentClients.add(client);
@@ -7229,10 +7231,20 @@ export function createWCodeAgentService(
         envelope.payload &&
         typeof envelope.payload === "object"
       ) {
-        const { pluginDiscoveryToolEnabled: _untrusted, ...payload } = envelope.payload as Record<
-          string,
-          unknown
-        >;
+        const {
+          inheritedWorkflowPermission: _untrustedGrant,
+          pluginDiscoveryToolEnabled: _untrusted,
+          ...payload
+        } = envelope.payload as Record<string, unknown>;
+        const inherited = readTrustedWCodeAgentV4Connection(params)?.inheritedWorkflowPermission;
+        if (inherited !== undefined) {
+          if (!permissionSnapshotClients.has(client))
+            throw new SessionControlError(
+              "unavailable",
+              "Runtime does not support permission snapshots",
+            );
+          payload.inheritedWorkflowPermission = inherited;
+        }
         envelope.payload = payload;
       }
       if (

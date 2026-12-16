@@ -72,6 +72,7 @@ export interface PermissionToolCapability {
 export type PermissionBehavior = "allow" | "ask" | "deny";
 
 export interface PermissionDecisionResult {
+  permissionSnapshot?: import("@wcode/session-control/contracts").SessionPermissionSnapshot;
   approvalMode?: "user-once";
   /** 判定自带的询问选项策略，覆盖工具声明的策略（Plan 下的 MCP 询问不提供始终允许）。 */
   optionsPolicy?: PermissionOptionsPolicy;
@@ -144,6 +145,42 @@ export class PermissionService {
 
     // 独立 Plan 优先于 Guarded 的 YOLO 基础策略，审批不能解除 Plan 的执行限制。
     const planEnabled = context.planEnabled ?? context.mode === "plan";
+    // 完全访问会跳过普通写工具确认，权限委派必须在该捷径前按本次调用审批。
+    if (
+      context.toolName === "CreateSession" &&
+      (context.input as { inheritPermissions?: unknown } | null)?.inheritPermissions === true
+    ) {
+      const { mode } = context;
+      if (
+        planEnabled ||
+        mode === "plan" ||
+        mode === "auto" ||
+        this.config.disallowedTools.has(context.toolName) ||
+        this.matchesProjectRules(projectRules, "deny", context, capability, rulePolicy)
+      ) {
+        return this.deny(
+          context,
+          capability,
+          "session.snapshot.denied",
+          "Permission inheritance is unavailable under the current policy",
+        );
+      }
+      const workflow =
+        this.sessionRules.allow?.some(
+          (rule) => rule.toolName === "CreateWorkflow" && rule.ruleContent === undefined,
+        ) ?? false;
+      return {
+        ...this.ask(
+          context,
+          capability,
+          "session.snapshot",
+          `在当前工作区创建独立会话，继承模式 ${mode === "yolo" ? "完全访问 (yolo)" : mode}，${workflow ? "继承 CreateWorkflow 会话授权" : "工作流按常规审批"}。仅限此次创建。`,
+        ),
+        permissionSnapshot: { mode, workflow },
+        approvalMode: "user-once",
+        optionsPolicy: "no-always-allow",
+      };
+    }
     if (!planEnabled && context.mode === "guarded" && toolCapability?.userApprovalRule) {
       return this.guardedSingleUseAsk(context, capability, toolCapability.userApprovalRule);
     }

@@ -243,6 +243,7 @@ export interface ToolExecutionContext {
   webSearchBudget?: WorkflowWebSearchBudgetPort;
   artifactStore?: ToolArtifactStorePort;
   /** 仅可信根会话装配；子代理不继承此控制权。 */
+  permissionSnapshot?: import("@wcode/session-control/contracts").SessionPermissionSnapshot;
   sessionControl?: SessionControlBinding;
   automationPort?: AutomationPort;
   offPeakPort?: OffPeakPort;

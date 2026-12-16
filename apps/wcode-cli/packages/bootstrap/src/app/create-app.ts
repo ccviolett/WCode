@@ -1,3 +1,4 @@
+import { buildSessionPermissionUpdates } from "../permission-options.js";
 import { createWorkspaceMcpTrust } from "../workspace-mcp-trust/index.js";
 import { createAppMcpConfigurationSource } from "./dynamic-mcp-config.js";
 import { createAppSkillPort } from "./dynamic-skill-catalog.js";
@@ -1396,6 +1397,8 @@ export async function createWCodeApp(options: WCodeAppOptions): Promise<WCodeApp
           accepted: false as const,
           reasonCode: "workspace_hooks_require_trust_capable_host" as const,
         }),
+      grantInheritedWorkflowPermission: () =>
+        permissionService.grantSessionPermission(buildSessionPermissionUpdates("CreateWorkflow")),
       // Settings pretrust 写盘后由 server 按 workspace 调用：重载 Trust store 到本
       // session 的 coordinator 并重发 admission 状态（详见 types.ts 注释）。
       reloadWorkspaceHookTrust: () =>

@@ -1,5 +1,17 @@
 import { z } from "zod";
 
+export const inheritPermissionsSchema = z
+  .boolean()
+  .optional()
+  .describe(
+    "Request user approval to copy execution mode and any existing CreateWorkflow session grant within this workspace only. Defaults to false.",
+  );
+export const permissionSnapshotSchema = z.strictObject({
+  mode: z.enum(["build", "edit", "guarded", "yolo"]),
+  workflow: z.boolean(),
+});
+export type SessionPermissionSnapshot = z.infer<typeof permissionSnapshotSchema>;
+
 // 命令与会话身份不能静默 trim，否则两个不同请求会被合并到同一个幂等键。
 export const identifierSchema = z
   .string()

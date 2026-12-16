@@ -36,6 +36,8 @@ export interface WCodeAgentV4ConnectionContext {
    * 是**连接**的事实，不是某一次订阅可以自选的口味。缺席 = 按旧消费者处理。
    */
   workflowRunDeltas?: boolean;
+  /** 仅 App Control 创建新根时注入。false 表示已确认模式，但没有工作流许可。 */
+  inheritedWorkflowPermission?: boolean;
   pluginDiscoveryUi?: boolean;
   historyFirst?: boolean;
 }
@@ -88,6 +90,9 @@ export function readTrustedWCodeAgentV4Connection(
     clientMode: context.clientMode,
     // 只认 true：缺席与 false 都是「旧消费者」，键在场与否是下游读端的判据。
     ...(context.workflowRunDeltas === true ? { workflowRunDeltas: true } : {}),
+    ...(typeof context.inheritedWorkflowPermission === "boolean"
+      ? { inheritedWorkflowPermission: context.inheritedWorkflowPermission }
+      : {}),
     ...(context.pluginDiscoveryUi === true ? { pluginDiscoveryUi: true } : {}),
     ...(context.historyFirst === true ? { historyFirst: true } : {}),
   };

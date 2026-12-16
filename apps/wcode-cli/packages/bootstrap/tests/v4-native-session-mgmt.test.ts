@@ -226,36 +226,40 @@ describe("v4 原生 createSession", () => {
     expect(createSessionRecord).toHaveBeenCalledWith({ workspaceId: "/w", mcpServers });
   });
 
-  it("Guarded 配置失败会清理新草稿且不执行首条输入", async () => {
-    const sendInput = vi.fn();
-    const deleteSession = vi.fn(async () => {});
-    const app = makeApp({
-      sendInput,
-      runtime: {
-        getSessionModelSelection: () => {
-          throw new Error("config unavailable");
-        },
-      },
-    });
-    const record = makeRecord({ app, persistence: "deferred" });
-    const { host } = makeCreateHost(record);
-    host.deleteSession = deleteSession;
-    await expect(
-      new V4CommandExecutor(host).execute(
-        envelope(
-          "createSession",
-          {
-            workspaceId: "/w",
-            config: { mode: "guarded" },
-            firstInput: { text: "do work", mode: "guarded" },
+  it.each(["guarded", "yolo"] as const)(
+    "%s 严格配置失败会清理新草稿且不执行首条输入",
+    async (mode) => {
+      const sendInput = vi.fn();
+      const deleteSession = vi.fn(async () => {});
+      const app = makeApp({
+        sendInput,
+        runtime: {
+          getSessionModelSelection: () => {
+            throw new Error("config unavailable");
           },
-          "draft",
+        },
+      });
+      const record = makeRecord({ app, persistence: "deferred" });
+      const { host } = makeCreateHost(record);
+      host.deleteSession = deleteSession;
+      await expect(
+        new V4CommandExecutor(host).execute(
+          envelope(
+            "createSession",
+            {
+              workspaceId: "/w",
+              config: { mode },
+              ...(mode === "yolo" ? { inheritedWorkflowPermission: true } : {}),
+              firstInput: { text: "do work", mode },
+            },
+            "draft",
+          ),
         ),
-      ),
-    ).rejects.toThrow("config unavailable");
-    expect(deleteSession).toHaveBeenCalledWith("s1");
-    expect(sendInput).not.toHaveBeenCalled();
-  });
+      ).rejects.toThrow("config unavailable");
+      expect(deleteSession).toHaveBeenCalledWith("s1");
+      expect(sendInput).not.toHaveBeenCalled();
+    },
+  );
 
   it("创建 draft record 时透传 Off-Peak 工具面 flag（D49：v4 是桌面新会话的实际创建路径）", async () => {
     const record = makeRecord({ app: makeApp(), persistence: "deferred" });
@@ -268,6 +272,53 @@ describe("v4 原生 createSession", () => {
     expect(createSessionRecord).toHaveBeenCalledWith(
       expect.objectContaining({ workspaceId: "/w", offPeakToolEnabled: true }),
     );
+  });
+
+  it.each([true, false])("首轮准入前应用权限快照，已有工作流许可 %s", async (workflow) => {
+    const order: string[] = [];
+    const app = makeApp({
+      getThoughtLevel: () => undefined,
+      getMode: () => "yolo",
+      runtime: {
+        getSessionModelSelection: () => undefined,
+        setExecutionState: async () => {
+          order.push("mode");
+        },
+      },
+      grantInheritedWorkflowPermission: () => order.push("workflow"),
+      sendInput: async (
+        _input: unknown,
+        options: { onTurnStartedObserved?: (event: unknown) => void },
+      ) => {
+        order.push("send");
+        options.onTurnStartedObserved?.({
+          id: "e",
+          type: SessionEventType.TurnStarted,
+          payload: { messageId: "first" },
+        });
+        return {};
+      },
+    });
+    const { host } = makeCreateHost(makeRecord({ app, persistence: "deferred" }));
+    host.admitInputCommand = vi.fn(async () => {
+      order.push("admit");
+      return { sourceCommandId: "cmd-1" };
+    });
+    host.cancelInputCommand = vi.fn().mockResolvedValue(undefined);
+    const config = { mode: "yolo", planEnabled: false };
+    await new V4CommandExecutor(host).execute(
+      envelope(
+        "createSession",
+        {
+          workspaceId: "/w",
+          config,
+          inheritedWorkflowPermission: workflow,
+          firstInput: { text: "start", ...config },
+        },
+        "draft",
+      ),
+    );
+    expect(order).toEqual(["mode", ...(workflow ? ["workflow"] : []), "admit", "send"]);
   });
 
   it("带 firstInput：经原生 prompt turn 提交（draft 提升 + inputId=commandId 锚点）", async () => {

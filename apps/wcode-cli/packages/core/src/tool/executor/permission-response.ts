@@ -15,6 +15,7 @@ export type PermissionFlowResult =
   | {
       allowed: true;
       executionInput: unknown;
+      permissionSnapshot?: import("@wcode/session-control/contracts").SessionPermissionSnapshot;
       permissionWaitMs?: number;
       /** 确认窗里的调整中实际生效的那部分（applyInputAdjustments 的 applied）。 */
       inputAdjustments?: Readonly<Record<string, unknown>>;
@@ -38,7 +39,7 @@ export function interpretPermissionResponse(params: {
 }): PermissionResponseTransition {
   const { deps, toolCall, entry, mode, decision, outcome, requestId } = params;
   const response = outcome.result;
-  if (mode === "guarded")
+  if (mode === "guarded" || decision.permissionSnapshot)
     validatePermissionResponse(response, decision.approvalMode === "user-once");
   if (response.decision === "deny") {
     return {

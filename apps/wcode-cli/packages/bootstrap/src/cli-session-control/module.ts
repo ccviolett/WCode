@@ -531,8 +531,10 @@ export function createCliSessionControlRuntime(
               }
               const root = attach(app, true);
               assertOpen();
-              // 新根采用独立安全模式；不从 actor 继承 yolo 或审批。
-              await app.setMode("build");
+              const { permissionSnapshot: snapshot } = input;
+              await app.setMode(snapshot?.mode ?? "build");
+              if (snapshot && app.getMode() !== snapshot.mode) throw new Error("Mode mismatch");
+              if (snapshot?.workflow) app.grantInheritedWorkflowPermission();
               await app.runtime.ensureSessionPersistedForExternalActivity(input.prompt, {
                 traceContext: trace(ctx, sessionId),
               });

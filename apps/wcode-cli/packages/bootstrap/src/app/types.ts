@@ -392,6 +392,7 @@ export interface WCodeApp {
   /** 设置授权落盘后更新同工作区会话的提示；不自动连接。 */
   reloadWorkspaceMcpTrust?(): Promise<void>;
   close?(): Promise<void>;
+  grantInheritedWorkflowPermission(): void;
   getMode(): CollaborationMode;
   getModel(): string;
   /** current-only 协议快照精确读取当前 Registry 模型，避免枚举整个目录。 */

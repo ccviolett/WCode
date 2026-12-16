@@ -1,5 +1,7 @@
 import { z } from "zod";
 import {
+  inheritPermissionsSchema,
+  permissionSnapshotSchema,
   atMessageSchema,
   executionIdSchema,
   withRequestIdentity,
@@ -45,11 +47,15 @@ export const cliReadSessionInputSchema = withSessionTarget(cliSessionRefSchema, 
 });
 // 规格 0.14：删除 cwd——唯一合法值是绑定的 workspace（实现侧按 realpath 校验，不等即 forbidden），
 // 工具自己已经知道它，让模型复述只会因软链接或尾斜杠而失败。
-export const cliCreateSessionInputSchema = withRequestIdentity({
-  prompt: promptSchema,
-  model: modelSchema.optional(),
-  requestId: requestIdSchema,
-});
+export const cliCreateSessionInputSchema = withRequestIdentity(
+  {
+    inheritPermissions: inheritPermissionsSchema,
+    prompt: promptSchema,
+    model: modelSchema.optional(),
+    requestId: requestIdSchema,
+  },
+  { permissionSnapshot: permissionSnapshotSchema.optional() },
+);
 export const cliForkSessionInputSchema = withSessionTarget(cliSessionRefSchema, {
   atMessage: atMessageSchema,
   requestId: requestIdSchema,

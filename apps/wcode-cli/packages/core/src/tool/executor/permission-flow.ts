@@ -316,6 +316,15 @@ export async function resolveToolPermission(
           };
         }
       }
+      if (
+        decision.permissionSnapshot &&
+        (outcome.source !== "broker" ||
+          outcome.result.decision === "modify" ||
+          outcome.result.modifiedInput !== undefined ||
+          outcome.result.inputAdjustments !== undefined)
+      ) {
+        throw new Error("Permission snapshot requires an unchanged one-time approval");
+      }
       transition =
         rewrite ??
         interpretPermissionResponse({
@@ -401,6 +410,7 @@ export async function resolveToolPermission(
     if (!adjusted.ok) return { allowed: false, result: adjusted.result };
     return {
       ...result,
+      ...(decision.permissionSnapshot ? { permissionSnapshot: decision.permissionSnapshot } : {}),
       executionInput: adjusted.executionInput,
       permissionWaitMs,
       ...(adjusted.applied === undefined ? {} : { inputAdjustments: adjusted.applied }),

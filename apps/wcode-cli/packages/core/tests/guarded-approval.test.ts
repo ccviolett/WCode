@@ -656,3 +656,44 @@ describe("Guarded executor authorization boundary", () => {
     expect(h.handler).not.toHaveBeenCalled();
   });
 });
+
+describe("CreateSession snapshot approval", () => {
+  it("完全访问仍只允许单次审批，只复制明确的工作流会话允许", () => {
+    const service = new PermissionService();
+    const request = {
+      toolName: "CreateSession",
+      mode: "yolo" as const,
+      input: { inheritPermissions: true },
+      riskLevel: "medium" as const,
+    };
+    expect(service.checkPermission({ ...request, input: {} }).allowed).toBe(true);
+    service.grantSessionPermission([
+      {
+        type: "addRules",
+        behavior: "allow",
+        rules: [
+          { toolName: "CreateSession" },
+          { toolName: "CreateWorkflow", ruleContent: "restricted" },
+        ],
+      },
+    ]);
+    expect(service.checkPermission(request)).toMatchObject({
+      decision: "ask",
+      approvalMode: "user-once",
+      optionsPolicy: "no-always-allow",
+      permissionSnapshot: { mode: "yolo", workflow: false },
+    });
+    service.grantSessionPermission([
+      { type: "addRules", behavior: "allow", rules: [{ toolName: "CreateWorkflow" }] },
+    ]);
+    expect(service.checkPermission(request)).toMatchObject({
+      decision: "ask",
+      permissionSnapshot: { mode: "yolo", workflow: true },
+    });
+    expect(service.checkPermission({ ...request, planEnabled: true }).decision).toBe("deny");
+    expect(
+      service.checkPermission(request, undefined, { deny: [{ toolName: "CreateSession" }] })
+        .decision,
+    ).toBe("deny");
+  });
+});

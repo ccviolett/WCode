@@ -99,6 +99,8 @@ export function createCliSessionControl(ports: CliSessionControlDependencies): C
     },
     async createSession(ctx, raw) {
       const input = parseInput(cliCreateSessionInputSchema, raw);
+      if (Boolean(input.inheritPermissions) !== Boolean(input.permissionSnapshot))
+        throw new SessionControlError("forbidden", "Missing or unsolicited snapshot");
       // 规格 0.14：cwd 已从工具面删除——唯一合法值就是调用者绑定的 workspace，实现侧还会按
       // realpath 复验。这里直接取绑定 workspace，并保留「必须唯一」的 fail-closed 判定。
       const bound = defaultCliScope(ctx.rootSession);

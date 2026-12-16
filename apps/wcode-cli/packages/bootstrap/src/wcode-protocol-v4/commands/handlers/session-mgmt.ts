@@ -37,12 +37,29 @@ async function createSession(
   envelope: CommandEnvelope,
 ): Promise<CommandResult | undefined> {
   const payload = envelope.payload as CommandPayloadMap["createSession"];
+  const inherited = payload.inheritedWorkflowPermission;
+  if (
+    inherited !== undefined &&
+    (!payload.config?.mode ||
+      !["build", "guarded", "edit", "yolo"].includes(payload.config.mode) ||
+      payload.firstInput?.mode !== payload.config.mode ||
+      payload.config.planEnabled ||
+      payload.firstInput.planEnabled)
+  ) {
+    throw new V4InputAdmissionRejectedError(
+      "proto.invalidPayload",
+      "Invalid snapshot configuration",
+    );
+  }
   if (!host.createSessionRecord) {
     throw new Error("v4 createSession requires host.createSessionRecord capability");
   }
   // "已创建 worktree" 只描述 cwd 指向的 worktree；缺 cwd 时没有可绑定的目录。
   if (payload.worktreeCreation && !payload.cwd) {
-    throw new V4InputAdmissionRejectedError("proto.invalidPayload", "worktreeCreation requires cwd");
+    throw new V4InputAdmissionRejectedError(
+      "proto.invalidPayload",
+      "worktreeCreation requires cwd",
+    );
   }
   // 完全空的 firstInput 必须在创建 record 前拒绝，避免失败请求遗留无效 deferred session。
   if (
@@ -77,8 +94,15 @@ async function createSession(
     const record = requireRecord(host, sessionId);
     try {
       await applyRequestedSessionConfig(host, record, payload.config);
+      if (inherited !== undefined && record.app.getMode() !== payload.config.mode)
+        throw new Error("Could not apply approved mode");
+      if (inherited) record.app.grantInheritedWorkflowPermission();
     } catch (error) {
-      if (payload.config.mode === "guarded" || payload.firstInput?.mode === "guarded") {
+      if (
+        inherited !== undefined ||
+        payload.config.mode === "guarded" ||
+        payload.firstInput?.mode === "guarded"
+      ) {
         // 根因：旧 catch 吞掉模式应用失败后仍提交首轮，Guarded 会静默退化。
         try {
           await host.deleteSession?.(sessionId);
