@@ -132,6 +132,7 @@ import {
   v4ConversationWorkflowRunWorkspaceResultSchema,
   WORKFLOW_WORKSPACE_LIMITS,
   WORKFLOW_RUN_EVENTS_PAGE_LIMITS,
+  WORKFLOW_RUN_FAILURE_MESSAGE_MAX_LENGTH,
   v4ConversationWorkflowRunEventsParamsSchema,
   v4ConversationWorkflowRunEventsResultSchema,
   v4ConversationWorkflowRunsParamsSchema,
@@ -609,6 +610,19 @@ export function emitReservedTopicFrame<F extends RoutedTopicFrame>(
   const wires = encodeReservedTopicFrame(reservation as TopicFrameReservation<RoutedTopicFrame>);
   for (const wire of wires) emit(wire);
   return reservation.commit();
+}
+
+// 历史错误原文可能超出 V4 摘要上限，直接校验会拒绝整页。只裁剪响应副本，保留完整记录。
+function boundWorkflowFailureMessage(
+  run: DynamicWorkflowRunSessionSummary,
+): DynamicWorkflowRunSessionSummary {
+  const message = run.failureMessage;
+  if (typeof message !== "string" || message.length <= WORKFLOW_RUN_FAILURE_MESSAGE_MAX_LENGTH) {
+    return run;
+  }
+  // 与 schema 一致按 UTF-16 码元计数，去掉切口处落单的高代理项。
+  const prefix = message.slice(0, WORKFLOW_RUN_FAILURE_MESSAGE_MAX_LENGTH);
+  return { ...run, failureMessage: prefix.replace(/[\uD800-\uDBFF]$/u, "") };
 }
 
 function subscriptionRouteKey(topic: string, subscriptionId: string, connectionId: string): string {
@@ -2021,7 +2035,9 @@ export class ConversationV4Gateway {
     const runs = await this.host.listDynamicWorkflowRuns(params.sessionId, {
       ...(params.limit === undefined ? {} : { limit: params.limit }),
     });
-    return v4ConversationWorkflowRunsResultSchema.parse({ runs });
+    return v4ConversationWorkflowRunsResultSchema.parse({
+      runs: runs.map(boundWorkflowFailureMessage),
+    });
   }
 
   /**

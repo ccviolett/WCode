@@ -741,6 +741,8 @@ export type V4ConversationWorkflowRunsParams = z.infer<
   typeof v4ConversationWorkflowRunsParamsSchema
 >;
 
+export const WORKFLOW_RUN_FAILURE_MESSAGE_MAX_LENGTH = 2048;
+
 export const v4ConversationWorkflowRunSummarySchema = z
   .object({
     runId: z.string().min(1),
@@ -767,7 +769,7 @@ export const v4ConversationWorkflowRunSummarySchema = z
     supersededBy: z.string().min(1).optional(),
     /** errored / stopped(provider|interrupted) 的结构化失败编码（`ProviderStop` / `Interrupted` …）。 */
     failureCode: z.string().min(1).max(64).optional(),
-    failureMessage: z.string().max(2048).optional(),
+    failureMessage: z.string().max(WORKFLOW_RUN_FAILURE_MESSAGE_MAX_LENGTH).optional(),
     /** 是否可恢复。CLI 按 resume 门的同一个谓词算好——UI 绝不自行推导（两处谓词会漂移）。 */
     resumable: z.boolean(),
   })

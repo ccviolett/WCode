@@ -1752,6 +1752,35 @@ describe("v4 conversation workflowRuns query", () => {
     resumable: true,
   };
 
+  it.each([2048, 2049, 5000])("单条 %i 码元错误不阻断整页，历史原文保留", async (size) => {
+    const failureMessage = "错".repeat(size);
+    const label = "名".repeat(160);
+    const failureCode = "E".repeat(64);
+    const row = { ...summary, runId: "other", failureMessage, label, failureCode };
+    const { runs } = await makeGateway(async () => [summary, row]).workflowRuns({
+      sessionId: "s1",
+    });
+    expect(runs).toEqual([
+      summary,
+      { ...row, failureMessage: "错".repeat(2048), label, failureCode },
+    ]);
+    expect(row.failureMessage).toBe(failureMessage);
+  });
+
+  it("失败摘要不在代理对中间截断", async () => {
+    const prefix = "b".repeat(2047);
+    const row = { ...summary, failureMessage: prefix + "🌸" };
+    const { runs } = await makeGateway(async () => [row]).workflowRuns({ sessionId: "s1" });
+    expect(runs).toStrictEqual([{ ...summary, failureMessage: prefix }]);
+  });
+
+  it("摘要限长不放宽运行状态校验", async () => {
+    const row = { ...summary, status: "invalid" } as unknown as DynamicWorkflowRunSessionSummary;
+    await expect(
+      makeGateway(async () => [row]).workflowRuns({ sessionId: "s1" }),
+    ).rejects.toThrow();
+  });
+
   it("limit 透传到能力面；resumable 由 CLI 算好、原样回传", async () => {
     const listRuns = vi.fn(async () => [summary]);
     const result = await makeGateway(listRuns).workflowRuns({ sessionId: "s1", limit: 8 });
