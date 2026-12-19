@@ -1,5 +1,11 @@
 # Changelog
 
+## [4.2.0-wcode.3](https://github.com/ccviolett/WCode/compare/v4.2.0-wcode.2...v4.2.0-wcode.3) (2026-12-19)
+
+### Bug Fixes
+
+* **testing:** retire deleted Desktop engineering gates ([d7703e3](https://github.com/ccviolett/WCode/commit/d7703e36694e8d782e12d8970612723e861561f6))
+
 ## [4.2.0-wcode.2](https://github.com/ccviolett/WCode/compare/v4.2.0-wcode.1...v4.2.0-wcode.2) (2026-12-19)
 
 ### Features
