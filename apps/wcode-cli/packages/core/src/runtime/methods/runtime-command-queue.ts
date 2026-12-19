@@ -187,7 +187,12 @@ async function runPostCommandActiveTargetLoop(
   command: RuntimeCommand,
   abortSignal: AbortSignal,
 ): Promise<Awaited<ReturnType<AgentRuntimeInternal["continueActiveTargetLoop"]>> | null> {
-  if (command.mode === "prompt" && command.options?.continueActiveTargetAfterTurn === true) {
+  // 核验关闭时没有停止判据，不能从普通消息进入无限自动轮次。
+  if (
+    command.mode === "prompt" &&
+    command.options?.continueActiveTargetAfterTurn === true &&
+    this.config.targetCompletionVerification?.enabled !== false
+  ) {
     const originalTrace = command.options.traceContext ?? command.traceContext;
     const inputOrigin = telemetryInputOrigin(command.options.intent, originalTrace.attributes);
     return await runActiveTargetContinuationLoop.call(this, {

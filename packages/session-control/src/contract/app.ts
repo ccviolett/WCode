@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  continuousGoalSchema,
   inheritPermissionsSchema,
   permissionSnapshotSchema,
   atMessageSchema,
@@ -75,6 +76,7 @@ export const appCreateSessionInputSchema = withRequestIdentity(
       "A project from ListProjects, replayed exactly as that result returned it.",
     ),
     inheritPermissions: inheritPermissionsSchema,
+    continuousGoal: continuousGoalSchema,
     prompt: promptSchema,
     model: appModelSchema.optional(),
     requestId: requestIdSchema,

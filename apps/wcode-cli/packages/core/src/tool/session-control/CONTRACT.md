@@ -14,5 +14,6 @@ CreateSession 的 inheritPermissions 仅请求继承。执行器按本次用户�
 
 测试入口为 `packages/core/tests/session-control/tools.test.ts`；同目录 contract.test.ts 验证有限集合。
 
+可选 continuousGoal 仅在 inheritPermissions 的单次审批中生效，随批准快照核对。模型不能通过 SendToSession 设置或重置目标。
 
 RequestWorkflowApprovals 只接受 sessionIds。由当前 App 服务内的登记表固定同工作区、同远端、已驻留独立根的 CreateWorkflow 请求。一次明确审批后通过原登记逐项答复，不新增跨 Host 写接口。临时许可不写盘、不进入创建快照。answered 仅说明已投递，后续执行结果另查。无待审项时不弹窗。普通消息、Hook、历史确认不能代替审批。

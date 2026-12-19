@@ -445,6 +445,7 @@ export interface WCodeApp {
     attachmentIndex?: number;
   }): Promise<{ kind: "local_path"; path: string; mediaType: string } | { kind: "chunked" }>;
   setTarget(input: {
+    fromFirstInput?: boolean;
     objective: string;
     /** 用户提交的原始 goal 命令；target 仍只存 objective，聊天行按该文本展示。 */
     displayText?: string;

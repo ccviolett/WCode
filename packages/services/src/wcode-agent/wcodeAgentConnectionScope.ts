@@ -38,6 +38,7 @@ export interface WCodeAgentV4ConnectionContext {
   workflowRunDeltas?: boolean;
   /** 仅 App Control 创建新根时注入。false 表示已确认模式，但没有工作流许可。 */
   inheritedWorkflowPermission?: boolean;
+  continuousGoal?: string;
   pluginDiscoveryUi?: boolean;
   historyFirst?: boolean;
 }
@@ -92,6 +93,9 @@ export function readTrustedWCodeAgentV4Connection(
     ...(context.workflowRunDeltas === true ? { workflowRunDeltas: true } : {}),
     ...(typeof context.inheritedWorkflowPermission === "boolean"
       ? { inheritedWorkflowPermission: context.inheritedWorkflowPermission }
+      : {}),
+    ...(typeof context.continuousGoal === "string"
+      ? { continuousGoal: context.continuousGoal }
       : {}),
     ...(context.pluginDiscoveryUi === true ? { pluginDiscoveryUi: true } : {}),
     ...(context.historyFirst === true ? { historyFirst: true } : {}),

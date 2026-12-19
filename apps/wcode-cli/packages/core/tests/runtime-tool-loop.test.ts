@@ -6839,7 +6839,10 @@ describe("AgentRuntime tool loop", () => {
       sessionID: sessionId,
     });
 
-    await runtime.executeTurn("finish target with verifier disabled");
+    await runtime.executeTurn("finish target with verifier disabled", undefined, {
+      continueActiveTargetAfterTurn: true,
+    });
+    expect(modelCallCount).toBe(1);
     const result = await runtime.continueActiveTargetIfIdle({
       verifyBeforeContinue: true,
     });

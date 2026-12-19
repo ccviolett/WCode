@@ -6,9 +6,19 @@ export const inheritPermissionsSchema = z
   .describe(
     "Request user approval to copy execution mode and any existing CreateWorkflow session grant within this workspace only. Defaults to false.",
   );
+export const continuousGoalSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((value) => Array.from(value).length <= 4000, "Goal exceeds 4000 characters")
+  .optional()
+  .describe(
+    "Optional ongoing goal for this new root. Requires inheritPermissions and one explicit approval. Stops at completion, pause or budget limit.",
+  );
 export const permissionSnapshotSchema = z.strictObject({
   mode: z.enum(["build", "edit", "guarded", "yolo"]),
   workflow: z.boolean(),
+  continuousGoal: continuousGoalSchema,
 });
 export type SessionPermissionSnapshot = z.infer<typeof permissionSnapshotSchema>;
 

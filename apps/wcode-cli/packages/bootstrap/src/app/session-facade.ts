@@ -195,6 +195,7 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
     action: "cleared" | "set" | "status_updated",
     input: {
       objective?: string;
+      fromFirstInput?: boolean;
       displayText?: string;
       status?: GoalStatus;
       tokenBudget?: number | null;
@@ -253,7 +254,8 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
       return cleared;
     }
     if (target) {
-      if (visibleObjective !== undefined) {
+      // 新根的首条消息由原准入路径记录，再记一次目标会制造第二条用户输入。
+      if (visibleObjective !== undefined && !input.fromFirstInput) {
         // /goal 同时是控制命令和用户 query。旧路径只把解析后的 objective
         // 落库，且 live 事件里没有这条输入；因此首轮实时列表为空，冷恢复后也丢失
         // `/goal` / `/target` / `replace` 原文。target 继续存 canonical objective，

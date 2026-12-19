@@ -436,6 +436,10 @@ describe("CreateSession permission snapshot", () => {
     const permissionSnapshot = { mode: "yolo" as const, workflow: true };
     await expect(tool.handler({ ...input, permissionSnapshot }, ctx)).rejects.toThrow();
     await expect(tool.handler(input, ctx)).rejects.toThrow();
+    await expect(tool.handler({ prompt: "go", continuousGoal: "run" }, ctx)).rejects.toThrow();
+    await expect(
+      tool.handler({ ...input, continuousGoal: "changed" }, { ...ctx, permissionSnapshot }),
+    ).rejects.toThrow();
     expect(createSession).not.toHaveBeenCalled();
     await expect(tool.handler(input, { ...ctx, permissionSnapshot })).rejects.toThrow(
       "reached port",
@@ -488,7 +492,7 @@ it.each(["allow", "deny", "modify"] as const)(
     const result = await executor.execute({
       id: createToolCallId("snapshot"),
       name: "CreateSession",
-      input: { prompt: "go", inheritPermissions: true },
+      input: { prompt: "go", inheritPermissions: true, continuousGoal: "verify the board" },
     });
     if (decision === "allow") expect(result.error).toBeUndefined();
     expect(ask).toHaveBeenCalledTimes(1);
@@ -500,7 +504,7 @@ it.each(["allow", "deny", "modify"] as const)(
     expect(createSession).toHaveBeenCalledTimes(decision === "allow" ? 1 : 0);
     if (decision === "allow")
       expect(createSession.mock.calls[0]?.[1]).toMatchObject({
-        permissionSnapshot: { mode: "yolo", workflow: true },
+        permissionSnapshot: { mode: "yolo", workflow: true, continuousGoal: "verify the board" },
       });
   },
 );

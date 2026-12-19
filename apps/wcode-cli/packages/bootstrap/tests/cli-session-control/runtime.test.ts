@@ -121,6 +121,91 @@ async function fixture(
 }
 
 describe("CLI session control runtime", () => {
+  it("continues an independent root after the first turn without a parent message", async () => {
+    const calls: string[] = [];
+    const f = await fixture(async (request) => {
+      if (calls.length >= 4) throw new Error("unexpected additional goal turn");
+      const latest = JSON.stringify(request.messages.at(-1));
+      if (latest.includes("Verify whether the active session goal")) {
+        const passed = calls.includes("continue");
+        calls.push(passed ? "verified" : "incomplete");
+        return {
+          ...answer,
+          text: JSON.stringify({
+            passed,
+            reason: passed ? "verified" : "more evidence needed",
+            nextAction: passed ? "" : "Check evidence.",
+          }),
+        };
+      }
+      calls.push(
+        latest.includes("Continue working toward the active session goal.")
+          ? "continue"
+          : "initial",
+      );
+      return answer;
+    });
+    const continuousGoal = "Verify research";
+    const result = await f.manager.control.createSession(f.ctx, {
+      prompt: "begin",
+      requestId: "autonomous",
+      inheritPermissions: true,
+      continuousGoal,
+      permissionSnapshot: { mode: "build", workflow: false, continuousGoal },
+    });
+    expect(result.firstInput).toBe("accepted");
+    await vi.waitFor(
+      async () => {
+        expect(calls).toEqual(["initial", "incomplete", "continue", "verified"]);
+        expect(
+          (await f.store.readTarget({ sessionID: result.session!.sessionId as SessionId }))?.status,
+        ).toBe("complete");
+      },
+      { timeout: 4000 },
+    );
+  });
+  it("sets the approved goal before the first input and never resets it on retry", async () => {
+    const started = deferred<void>();
+    const finish = deferred<ModelResult>();
+    const f = await fixture(async () => {
+      started.resolve();
+      return finish.promise;
+    });
+    const continuousGoal = "verify the research";
+    const request = {
+      prompt: "start",
+      requestId: "goal-test",
+      continuousGoal,
+      inheritPermissions: true,
+      permissionSnapshot: { mode: "build" as const, workflow: false, continuousGoal },
+    };
+    await expect(
+      f.manager.control.createSession(f.ctx, { ...request, continuousGoal: "other" }),
+    ).rejects.toThrow();
+    const result = await f.manager.control.createSession(f.ctx, request);
+    try {
+      await started.promise;
+      const id = result.session!.sessionId as SessionId;
+      expect(await f.store.readTarget({ sessionID: id })).toMatchObject({
+        objective: continuousGoal,
+        status: "active",
+      });
+      // 系统提醒也按 user 落库，核对会话可见输入，避免把提醒误判为重复首发。
+      const read = await f.manager.control.readSession(f.ctx, {
+        session: result.session!,
+        view: "messages",
+      });
+      expect(
+        read.view === "messages" &&
+          read.messages.filter((m) => m.role === "user").map((m) => m.text),
+      ).toEqual(["start"]);
+      await f.store.updateTargetStatus({ sessionID: id, status: "paused" });
+      expect(await f.manager.control.createSession(f.ctx, request)).toEqual(result);
+      expect((await f.store.readTarget({ sessionID: id }))?.status).toBe("paused");
+    } finally {
+      finish.resolve(answer);
+    }
+  });
   it("applies snapshot once to the independent root before admission", async () => {
     const f = await fixture(async () => answer);
     const input = {

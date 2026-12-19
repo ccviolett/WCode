@@ -521,6 +521,12 @@ export function createCliSessionControlRuntime(
                 traceContext: trace(ctx, sessionId),
               });
               if (snapshot?.workflow) app.grantInheritedWorkflowPermission();
+              if (snapshot?.continuousGoal)
+                await app.setTarget({
+                  objective: snapshot.continuousGoal,
+                  status: "active",
+                  fromFirstInput: true,
+                });
               validate(ctx, grant);
               const first = await submit(ctx, root, input.prompt, input.requestId, grant);
               const { admission, ...receipt } = first;

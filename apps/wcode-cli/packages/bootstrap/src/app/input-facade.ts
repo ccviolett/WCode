@@ -220,6 +220,10 @@ export function createInputFacade(deps: CreateInputFacadeDeps): InputFacade {
         const prepared = await prepareRuntimePrompt(promptInput, options);
         const result = await deps.runtime.admitPrompt(prepared.input, prepared.storedAttachments, {
           ...options,
+          // 首发和跨会话消息走 admitPrompt，漏传此位会让已批准的持续目标只跑一轮。
+          // 特殊执行轮的工具限制和成本归属不能被无归属的续跑绕过。
+          continueActiveTargetAfterTurn:
+            !options?.automationId && !options?.offPeakTaskId && !options?.toolDisallowlist?.length,
           delivery,
           traceContext: options?.traceContext ?? deps.traceContext,
           ...(prepared.input !== promptInput.text ? { displayInput: promptInput.text } : {}),

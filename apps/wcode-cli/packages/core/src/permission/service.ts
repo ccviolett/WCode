@@ -197,14 +197,16 @@ export class PermissionService {
           optionsPolicy: "no-always-allow",
         };
       const workflow = this.hasWorkflowGrant();
+      const goal = (context.input as { continuousGoal?: unknown }).continuousGoal;
+      const continuousGoal = typeof goal === "string" ? goal.trim() : undefined;
       return {
         ...this.ask(
           context,
           capability,
           "session.snapshot",
-          `在当前工作区创建独立会话，继承模式 ${mode === "yolo" ? "完全访问 (yolo)" : mode}，${workflow ? "继承 CreateWorkflow 会话授权" : "工作流按常规审批"}。仅限此次创建。`,
+          `在当前工作区创建独立会话，继承模式 ${mode === "yolo" ? "完全访问 (yolo)" : mode}，${workflow ? "继承 CreateWorkflow 会话授权" : "工作流按常规审批"}。仅限此次创建。${continuousGoal ? "\n持续执行目标（允许自动续跑）：" + continuousGoal : ""}`,
         ),
-        permissionSnapshot: { mode, workflow },
+        permissionSnapshot: { mode, workflow, ...(continuousGoal ? { continuousGoal } : {}) },
         approvalMode: "user-once",
         optionsPolicy: "no-always-allow",
       };

@@ -22,3 +22,5 @@ close → 封闭入口 → beginShutdown/abort → 等待 completion → 取消�
 - 关闭先封闭准入，显式 abort 活跃和原 command FIFO 的待执行输入，等待完成/取消持久化，再取消后台运行并释放 App。晚到工厂结果也归本次 close 收口。单个取消/清理失败不跳过其他 App 资源释放，失败最终汇总报告。宿主必须在 shared store/provider 之前 await manager.close。后台根不脱离发起进程继续运行。
 
 验证使用真实 bootstrap App、Core runtime、SQLite 与受控模型 executor，覆盖 create/send/wait、busy FIFO、并发输入顺序、fork/rename/精确 interrupt、取消观察、权限隔离、部分失败、容量及关闭交错。失败时夹具输出真实 turn 事件。此证据不覆盖跨终端 owner 路由，当前无该能力。
+
+批准的 continuousGoal 在同一创建回执内绑定到目标根，在首条输入前生效。普通首发和后续交互交由运行时按当前 active 目标核验和续跑。

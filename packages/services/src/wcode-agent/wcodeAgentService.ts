@@ -1723,6 +1723,7 @@ export function createWCodeAgentService(
    * 在 runtime/capabilities 中声明 extensionInputSource 的 CLI 连接
    * （apps/wcode-cli/docs/design/v2/conversation-input-source.md §7）。
    */
+  const continuousGoalClients = new WeakSet<WCodeProtocolClient>();
   const permissionSnapshotClients = new WeakSet<WCodeProtocolClient>();
   const extensionInputSourceClients = new WeakSet<WCodeProtocolClient>();
   /** 在 runtime/capabilities 中声明 conversationQuoteComment 的 CLI 连接（选区批注）。 */
@@ -4157,6 +4158,7 @@ export function createWCodeAgentService(
         // 扩展来源只发给声明该能力的 CLI：旧 CLI 对 sendText 整条拒绝，对 createSession.firstInput
         // 静默剥掉来源，消息会被当成用户亲自输入。
         if (capabilities.extensionInputSource === true) extensionInputSourceClients.add(client);
+        if (capabilities.sessionContinuousGoal === true) continuousGoalClients.add(client);
         if (capabilities.sessionPermissionSnapshot === true) permissionSnapshotClients.add(client);
         // 旧 CLI 会静默剥掉引用上的 comment / agent：用户看到批注而模型收不到，入口只对声明者开放。
         if (capabilities.conversationQuoteComment === true) {
@@ -7233,10 +7235,20 @@ export function createWCodeAgentService(
       ) {
         const {
           inheritedWorkflowPermission: _untrustedGrant,
+          continuousGoal: _untrustedGoal,
           pluginDiscoveryToolEnabled: _untrusted,
           ...payload
         } = envelope.payload as Record<string, unknown>;
-        const inherited = readTrustedWCodeAgentV4Connection(params)?.inheritedWorkflowPermission;
+        const trustedCreation = readTrustedWCodeAgentV4Connection(params);
+        const inherited = trustedCreation?.inheritedWorkflowPermission;
+        if (trustedCreation?.continuousGoal !== undefined) {
+          if (inherited === undefined || !continuousGoalClients.has(client))
+            throw new SessionControlError(
+              "unavailable",
+              "Runtime does not support approved continuous goals",
+            );
+          payload.continuousGoal = trustedCreation.continuousGoal;
+        }
         if (inherited !== undefined) {
           if (!permissionSnapshotClients.has(client))
             throw new SessionControlError(

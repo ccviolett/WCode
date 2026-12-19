@@ -38,6 +38,11 @@ async function createSession(
 ): Promise<CommandResult | undefined> {
   const payload = envelope.payload as CommandPayloadMap["createSession"];
   const inherited = payload.inheritedWorkflowPermission;
+  if (payload.continuousGoal !== undefined && inherited === undefined)
+    throw new V4InputAdmissionRejectedError(
+      "proto.invalidPayload",
+      "Continuous goal requires an approved snapshot",
+    );
   if (
     inherited !== undefined &&
     (!payload.config?.mode ||
@@ -103,6 +108,12 @@ async function createSession(
         );
         record.app.grantInheritedWorkflowPermission();
       }
+      if (payload.continuousGoal)
+        await record.app.setTarget({
+          objective: payload.continuousGoal,
+          status: "active",
+          fromFirstInput: true,
+        });
     } catch (error) {
       if (
         inherited !== undefined ||

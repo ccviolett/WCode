@@ -163,6 +163,7 @@ export const wcodeRuntimeCapabilitiesSchema = z.object({
    * （apps/wcode-cli/docs/design/v2/conversation-input-source.md §7）。
    */
   sessionPermissionSnapshot: z.boolean().optional(),
+  sessionContinuousGoal: z.boolean().optional(),
   extensionInputSource: z.boolean().optional(),
   /**
    * CLI 认识对话引用上的 comment / agent 字段（选区批注）。旧 CLI 的 quote schema 非 strict，

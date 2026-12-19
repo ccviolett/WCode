@@ -109,7 +109,7 @@ const commonDefinitions = (kind: "cli" | "app"): Definition[] => [
     method: "createSession",
     hint: "create an independent session with a first prompt",
     description:
-      "Create a root session and submit its first prompt. Creation and input admission are reported separately. Does not steal focus.",
+      "Create a root session and submit its first prompt. Creation and input admission are reported separately. Optional continuousGoal requires inheritPermissions and explicit approval. Does not steal focus.",
     input:
       kind === "cli" ? schemas.cliCreateSessionInputSchema : schemas.appCreateSessionInputSchema,
     output: schemas.createSessionResultSchema,
@@ -272,11 +272,16 @@ function createEntry(kind: "cli" | "app", definition: Definition): ToolEntry {
           throw new schemas.SessionControlError("forbidden", "Explicit workflow review required");
         return definition.output.parse(context.workflowReview.apply());
       }
+      const creation = parsed as { inheritPermissions?: boolean; continuousGoal?: string };
       if (
         definition.method === "createSession" &&
-        (parsed as { inheritPermissions?: boolean }).inheritPermissions
+        (creation.inheritPermissions || creation.continuousGoal)
       ) {
-        if (!context.permissionSnapshot)
+        if (
+          !creation.inheritPermissions ||
+          !context.permissionSnapshot ||
+          creation.continuousGoal !== context.permissionSnapshot.continuousGoal
+        )
           throw new schemas.SessionControlError(
             "forbidden",
             "Permission snapshot requires explicit approval",

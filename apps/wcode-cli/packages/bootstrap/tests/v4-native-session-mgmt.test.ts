@@ -274,6 +274,22 @@ describe("v4 原生 createSession", () => {
     );
   });
 
+  it("持续目标缺少快照时拒绝创建", async () => {
+    const { host, createSessionRecord } = makeCreateHost(
+      makeRecord({ app: makeApp(), persistence: "deferred" }),
+    );
+    await expect(
+      new V4CommandExecutor(host).execute(
+        envelope(
+          "createSession",
+          { workspaceId: "/w", continuousGoal: "run", firstInput: { text: "start" } },
+          "draft",
+        ),
+      ),
+    ).rejects.toThrow("approved snapshot");
+    expect(createSessionRecord).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])("首轮准入前应用权限快照，已有工作流许可 %s", async (workflow) => {
     const order: string[] = [];
     const app = makeApp({
@@ -290,6 +306,14 @@ describe("v4 原生 createSession", () => {
         },
       },
       grantInheritedWorkflowPermission: () => order.push("workflow"),
+      setTarget: async (input: unknown) => {
+        expect(input).toEqual({
+          objective: "finish research",
+          status: "active",
+          fromFirstInput: true,
+        });
+        order.push("goal");
+      },
       sendInput: async (
         _input: unknown,
         options: { onTurnStartedObserved?: (event: unknown) => void },
@@ -317,6 +341,7 @@ describe("v4 原生 createSession", () => {
           workspaceId: "/w",
           config,
           inheritedWorkflowPermission: workflow,
+          continuousGoal: "finish research",
           firstInput: { text: "start", ...config },
         },
         "draft",
@@ -325,6 +350,7 @@ describe("v4 原生 createSession", () => {
     expect(order).toEqual([
       "mode",
       ...(workflow ? ["persist", "workflow"] : []),
+      "goal",
       "admit",
       "send",
     ]);

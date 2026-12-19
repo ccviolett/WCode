@@ -260,6 +260,7 @@ export function createAppExecutionPorts(
     envelope: CommandEnvelope,
     projectId?: string | null,
     inheritedWorkflowPermission?: boolean,
+    continuousGoal?: string,
   ) {
     const binding = getAppControlBinding(context);
     return deps.agent.sendConversationCommandV4(
@@ -269,6 +270,7 @@ export function createAppExecutionPorts(
           connectionId: binding.connectionId,
           clientMode: "desktop-continuous",
           inheritedWorkflowPermission,
+          continuousGoal,
         },
       ),
     );
@@ -388,7 +390,10 @@ export function createAppExecutionPorts(
           "Remote creation requires a trusted workspace identity",
         );
       const snapshot = input.permissionSnapshot;
-      if (Boolean(snapshot) !== Boolean(input.inheritPermissions))
+      if (
+        Boolean(snapshot) !== Boolean(input.inheritPermissions) ||
+        input.continuousGoal !== snapshot?.continuousGoal
+      )
         throw new SessionControlError("forbidden", "Missing or unsolicited snapshot");
       if (snapshot) {
         if (
@@ -446,6 +451,7 @@ export function createAppExecutionPorts(
           request,
           input.project.projectId,
           snapshot?.workflow,
+          snapshot?.continuousGoal,
         );
       } catch (error) {
         if (error instanceof SessionControlError) throw error;

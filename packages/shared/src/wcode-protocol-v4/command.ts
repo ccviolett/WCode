@@ -90,6 +90,12 @@ export const commandPayloadSchemas = {
   // firstInput 缺省 → phase=draft 空会话；携带 → 直接 turnHeader+userInput rows。
   createSession: z.object({
     inheritedWorkflowPermission: z.boolean().optional(),
+    continuousGoal: z
+      .string()
+      .trim()
+      .min(1)
+      .refine((value) => Array.from(value).length <= 4000)
+      .optional(),
     // Host 预留归属使用稳定 ID；CLI 仍负责拒绝覆盖既有会话。
     sessionId: z.string().min(1).optional(),
     additionalDirectories: z.array(z.string().min(1)).max(256).optional(),

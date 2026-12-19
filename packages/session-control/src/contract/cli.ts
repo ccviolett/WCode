@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  continuousGoalSchema,
   inheritPermissionsSchema,
   permissionSnapshotSchema,
   atMessageSchema,
@@ -50,6 +51,7 @@ export const cliReadSessionInputSchema = withSessionTarget(cliSessionRefSchema, 
 export const cliCreateSessionInputSchema = withRequestIdentity(
   {
     inheritPermissions: inheritPermissionsSchema,
+    continuousGoal: continuousGoalSchema,
     prompt: promptSchema,
     model: modelSchema.optional(),
     requestId: requestIdSchema,
