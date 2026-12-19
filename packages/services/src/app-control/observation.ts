@@ -6,6 +6,7 @@ import {
   type OperationFeed,
   type OperationSnapshot,
   type OperationUpdate,
+  type SessionSummary,
 } from "@wcode/session-control/contracts";
 import {
   TopicWireFrameAssembler,
@@ -28,9 +29,7 @@ import { withTrustedWCodeAgentV4Connection } from "#src/wcode-agent/wcodeAgentCo
 export async function readAppLiveSummary(
   agent: IWCodeAgentService,
   session: AppSessionRef,
-): Promise<
-  { status: "unknown" | "idle" | "running" | "needs_attention"; executionId?: string } | undefined
-> {
+): Promise<Pick<SessionSummary, "status" | "executionId" | "attention"> | undefined> {
   const target = {
     workspacePath: session.workspacePath,
     workspaceIdentity: session.workspaceIdentity,
@@ -44,8 +43,24 @@ export async function readAppLiveSummary(
       contentProfile: "index",
     });
     const turnId = snapshot.runtime.activeTurnId;
+    // waiting 还可能是其他交互。仅在活跃投影提供证据时标注具体类型，避免误报工作流授权。
+    const permission =
+      snapshot.projection.pendingPermissions.find((item) => item.toolName === "CreateWorkflow") ??
+      snapshot.projection.pendingPermissions[0];
+    const attention: SessionSummary["attention"] = permission
+      ? {
+          kind: "approval",
+          ...(permission.toolName === "CreateWorkflow"
+            ? { toolName: "CreateWorkflow" as const }
+            : {}),
+        }
+      : snapshot.projection.activeToolCalls.some(
+            (call) => call.toolName === "AskUserQuestion" && call.status === "running",
+          )
+        ? { kind: "question" }
+        : undefined;
     const status =
-      snapshot.projection.pendingPermissions.length > 0 ||
+      attention ||
       snapshot.runtime.pendingRequestIds?.length > 0 ||
       snapshot.projection.status === "waiting"
         ? ("needs_attention" as const)
@@ -54,7 +69,8 @@ export async function readAppLiveSummary(
           : snapshot.projection.status === "idle" || snapshot.projection.status === "completed"
             ? ("idle" as const)
             : ("unknown" as const);
-    if (!turnId) return { status };
+    const summary = { status, ...(attention ? { attention } : {}) };
+    if (!turnId) return summary;
     // 旧事件接口只支持 tail limit，不能把 afterSeq 当成向前分页。逐级扩大有界窗口，
     // 长轮超过保留窗口时保持无 executionId，禁止把 turnId/lease runId 充当停止凭据。
     for (const limit of [200, 1_000, 5_000]) {
@@ -69,10 +85,10 @@ export async function readAppLiveSummary(
         ? wcodeTurnStartedEventPayloadSchema.safeParse(started.payload)
         : undefined;
       if (payload?.success && payload.data.foregroundExecutionId)
-        return { status, executionId: payload.data.foregroundExecutionId };
+        return { ...summary, executionId: payload.data.foregroundExecutionId };
       if (events.length < limit) break;
     }
-    return { status };
+    return summary;
   } catch (error) {
     const code = (error as { code?: unknown })?.code;
     if (

@@ -880,7 +880,9 @@ export function PermissionDialog({
   const shouldUseWorkflowBlock = isWorkflowAsk;
   // 保存确认窗同理，但问句、内容与选项都不同：没有图、没有 Refine，主体是落点 + 元数据 + 脚本。
   const shouldUseSaveWorkflowBlock = blockKind === "saveWorkflow";
-  // 限高布局目前只给保存确认窗（docs/dynamic-workflow/launch.md「`SaveWorkflow`」第 4 步）：窗口上限与
+  // 集中审批的说明已列出核验后的目标。原始参数可能含无效目标，重复展示容易误解授权范围。
+  const workflowReview = request.kind === "RequestWorkflowApprovals" && Boolean(displayReason);
+  // 长列表复用保存确认窗的限高布局，窗口上限与
   // 问答窗（ElicitationDialog）相同；选项以上全部内容是**唯一**的纵向滚动区，选项、反馈行与确认
   // 隔一条细线钉在下面。滚动区用负外边距铺满窗宽，滚动条贴窗口边缘、细线横贯整窗。
   // Bugfix：上一版问句钉顶、中段滚动、段内三块各自滚动、窗口再兜底滚动，最多五层滚动容器叠在
@@ -888,7 +890,7 @@ export function PermissionDialog({
   // 钉底只在屏幕够高（≥36rem）时成立：选项、最多 5 行的反馈、错误行与确认栏本身就有约 320px，
   // 矮屏（如横屏手机）上它们会高过上限、被窗口裁掉，确认按钮跟着消失。所以基础布局是整窗一个
   // 滚动区（选项随内容滚动），够高才切到「选项以上滚、选项钉底」；两种高度下都只有一个滚动容器。
-  const bounded = shouldUseSaveWorkflowBlock;
+  const bounded = shouldUseSaveWorkflowBlock || workflowReview;
   return (
     <div ref={rootRef} className="w-full shrink-0 relative z-1">
       <div
@@ -924,7 +926,9 @@ export function PermissionDialog({
             !shouldUseWorkflowBlock &&
             !shouldUseSaveWorkflowBlock &&
             displayReason ? (
-              <p className="text-ui-base leading-5 text-foreground">{displayReason}</p>
+              <p className="text-ui-base leading-5 whitespace-pre-line [overflow-wrap:anywhere] text-foreground">
+                {displayReason}
+              </p>
             ) : null}
             {shouldUseSwitchModePlaceholder ? (
               <div className="flex items-center gap-2 text-ui-base text-foreground">
@@ -953,7 +957,7 @@ export function PermissionDialog({
             ) : shouldUseSaveWorkflowBlock ? (
               // 同上：保存 gate 的问句（保存 / 覆盖两句）由块自己给出，不复用协议 reason。
               <SaveWorkflowPermissionBlock request={request} />
-            ) : (
+            ) : workflowReview ? null : (
               // 审批直接使用 renderer，绕过 ToolCallBlock 时也必须提供宿主展示能力。
               <ToolPresentationCapabilitiesProvider value={presentationCapabilities}>
                 <PermissionBlock {...blockContext} />
@@ -1006,8 +1010,9 @@ export function PermissionDialog({
                     ? fallbackLabel
                     : knownNameLabel) ??
                   (preferOptionName ? option.name : (fallbackLabel ?? option.name));
+                // “仅允许这一次”描述的是工具调用，容易被误读为只批准当前工作流。
                 const description =
-                  (preferOptionName && !knownNameLabel) || !descriptionMessageId
+                  workflowReview || (preferOptionName && !knownNameLabel) || !descriptionMessageId
                     ? null
                     : intl.formatMessage({ id: descriptionMessageId });
                 const ruleScopes =

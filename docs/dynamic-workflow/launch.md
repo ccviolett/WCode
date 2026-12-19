@@ -983,19 +983,17 @@ whose text becomes the deny reason.
 ### Always allow in this session
 
 Option 2 exists because a user who has read and approved one script in a session should
-not be asked again for every revision of it. The grant is session-scoped and never
-persisted:
+not be asked again for every revision of it. The grant is session-scoped.
 
 - The option's response carries no `permissionUpdates`. The broker synthesizes
   `sessionPermissionUpdates: [{ addRules, allow, rules: [{ toolName: "CreateWorkflow" }] }]`
   on the answer side; that field never crosses the wire.
-- The permission service merges it into an in-memory session ruleset. The project
-  permission store is never written.
+- The CLI stores an unconditional CreateWorkflow grant in local_setting bound to the session and workspace. Other session grants remain in memory. Project rules are unchanged.
 - The rule is per tool, not per script: every later `CreateWorkflow` in the session runs
   without a window, with no permission event. An `AmendWorkflow` window (another session's
   run) offers the same option and writes its own rule; the two grants are independent.
-- One permission service instance is one app is one session. Restarting the desktop, cold
-  resuming the session, or `/new` starts from an empty ruleset and asks again.
+- Idle eviction and restart preserve CreateWorkflow approval. Fresh sessions and forks start without it unless a user approved an explicit creation snapshot. Existing sessions without a record must approve once.
+- Run `wcode revoke-workflow-grant SESSION_ID` on the host holding that session to restore normal confirmation at the next check. This does not interrupt admitted runs or change independent child grants.
 - General-purpose and custom subagents share the parent's permission service and inherit
   the grant. The Explore subagent has its own instance. Workflow children cannot call
   `CreateWorkflow` at all (see "Recorded exceptions").
@@ -3026,7 +3024,7 @@ enabling the hub fixture must not change unrelated specs or the fail-closed prod
   input channel makes the window and the policy see the script on every version.
 - **Enforcing "exactly one source" in the zod schema.** The normalized input carries both.
 - **A persistent (project-level) "always allow" for `CreateWorkflow`.** It would close the
-  gate forever; the session grant closes it for one process lifetime.
+  gate forever; the session grant applies only to that session until revoked.
 - **Waiving confirmation for every `AmendWorkflow`.** `run_id` is a string any run in the
   project satisfies, and an amended script may add tool-using subagents; the rule binds to
   runs this session started.

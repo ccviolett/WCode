@@ -1,3 +1,4 @@
+import { workflowReviewInput } from "./workflow-review.js";
 import { z } from "zod";
 import * as schemas from "@wcode/session-control/contracts";
 import type { ToolEntry, ToolExecutionContext } from "../types.js";
@@ -207,7 +208,10 @@ function createEntry(kind: "cli" | "app", definition: Definition): ToolEntry {
       name,
       description: definition.description,
       searchHint: definition.hint,
-      modelInstructions: instructionsFor(definition.input),
+      modelInstructions:
+        definition.method === "requestWorkflowApprovals"
+          ? [definition.description]
+          : instructionsFor(definition.input),
       shouldDefer: true,
       readOnly,
       destructive: false,
@@ -263,6 +267,11 @@ function createEntry(kind: "cli" | "app", definition: Definition): ToolEntry {
       const tool = modelFacing(definition.input);
       const raw = tool.parse(input);
       let parsed = needsRequestId(tool) ? withRequestId(raw, context) : raw;
+      if (definition.method === "requestWorkflowApprovals") {
+        if (!context.workflowReview)
+          throw new schemas.SessionControlError("forbidden", "Explicit workflow review required");
+        return definition.output.parse(context.workflowReview.apply());
+      }
       if (
         definition.method === "createSession" &&
         (parsed as { inheritPermissions?: boolean }).inheritPermissions
@@ -327,6 +336,23 @@ const appOnlyTools: ToolEntry[] = [
     description: "Pin or unpin a product session without changing its execution.",
     input: schemas.appSetSessionPinnedInputSchema,
     output: schemas.mutationResultSchema,
+  },
+  {
+    name: "RequestWorkflowApprovals",
+    method: "requestWorkflowApprovals",
+    hint: "review pending CreateWorkflow requests across active sessions",
+    description:
+      "Ask the user once to approve pending CreateWorkflow requests in listed active roots on this workspace and allow future CreateWorkflow in those runtimes until eviction or restart. Use ReadSession to find waiting targets. An answer is not execution. Never retry a denial.",
+    input: workflowReviewInput,
+    output: z.array(
+      z.strictObject({
+        sessionId: z.string(),
+        requestId: z.string().optional(),
+        status: z.enum(["answered", "expired", "unavailable"]),
+        temporaryGrantApplied: z.boolean(),
+        execution: z.literal("unknown"),
+      }),
+    ),
   },
 ].map((definition) => createEntry("app", definition));
 

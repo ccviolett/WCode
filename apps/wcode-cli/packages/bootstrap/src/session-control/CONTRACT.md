@@ -12,3 +12,5 @@
 callerSessionId 固定取启动绑定，callId/turnId/traceId 来自工具执行上下文。Host 通过实际连接重新建立授权和 Source；客户端不传权限模式或替目标审批。错误保持核心稳定 code；传输断开与未知响应不自动回落。
 
 工具取消或 310 秒等待预算结束只清理当前调用。写请求可能已经被接纳，调用者需保留 requestId 对账。读取不导航、不标已读。桌面 continuous 与手机 replayable 继续由原 Host owner 交付。
+
+RequestWorkflowApprovals 复用本服务的原生 V4 交互登记表。主会话工具只提交目标 ID，审批清单由 prepareWorkflowApprovals 在当前实例内构建。此动作不经过反向 RPC，不接受跨服务、跨远端或历史会话。没有活动的 CreateWorkflow 登记时不授予许可。会话内单独审批和新建快照沿用原有路径。

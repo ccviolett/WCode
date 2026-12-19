@@ -96,7 +96,13 @@ async function createSession(
       await applyRequestedSessionConfig(host, record, payload.config);
       if (inherited !== undefined && record.app.getMode() !== payload.config.mode)
         throw new Error("Could not apply approved mode");
-      if (inherited) record.app.grantInheritedWorkflowPermission();
+      if (inherited) {
+        // 授权必须先于输入准入，但不能先于会话落盘。复用首发幂等边界，避免孤立许可。
+        await record.app.runtime.ensureSessionPersistedForExternalActivity(
+          payload.firstInput!.text,
+        );
+        record.app.grantInheritedWorkflowPermission();
+      }
     } catch (error) {
       if (
         inherited !== undefined ||

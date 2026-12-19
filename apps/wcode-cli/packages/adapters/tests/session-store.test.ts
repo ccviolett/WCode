@@ -413,7 +413,14 @@ describe("virtual project CLI session facts", () => {
     );
     expect(trees?.get(unrelated)).toEqual([unrelated]);
 
+    const grant = store.workflowGrantFor(parent.session.id, "workspace");
+    grant.allow();
+    const forkGrant = store.workflowGrantFor(fork, "workspace");
+    expect(forkGrant.has()).toBe(false);
+    forkGrant.allow();
     await store.purgeSessions?.([parent.session.id]);
+    expect(grant.has()).toBe(false);
+    expect(forkGrant.has()).toBe(true);
     expect(await store.getSession(parent.session.id)).toBeNull();
     expect(await store.getSession(child)).toBeNull();
     expect(await store.getSession(grandchild)).toBeNull();

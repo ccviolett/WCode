@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import {
+  CoreErrorType,
   HookEventName,
   SessionEventType,
   createRootTraceContext,
@@ -29,23 +30,9 @@ import { createToolRegistry } from "../src/tool/registry.js";
 import type { HookRunner } from "../src/hooks/index.js";
 import type { ToolEntry } from "../src/tool/types.js";
 
-// 统计真实编译次数，让"把 gate 前分析折叠进 handler 自身分析"的记忆槽变得可断言。
-// 用 importOriginal 保持分析本身是真的——下面的 display 断言依赖真实因果图。
-const { analyzedScripts } = vi.hoisted(() => ({ analyzedScripts: [] as string[] }));
+// 主线程 mock 观测不到 Worker 编译。同步与异步共用缓存，每次未命中对应一次新分析。
+import { getAnalyzeScriptCacheStats } from "../src/tool/handlers/workflow-script-analysis.js";
 
-vi.mock("@wcode/dynamic-workflow", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@wcode/dynamic-workflow")>();
-  return {
-    ...actual,
-    analyzeWorkflowScript: (script: string) => {
-      analyzedScripts.push(script);
-      return actual.analyzeWorkflowScript(script);
-    },
-  };
-});
-
-// 记忆槽是单槽、按脚本原文取键，所以每个用例用自己的脚本；否则上一个用例存下的分析
-// 会直接满足下一个用例的断言。
 function cleanScript(actor: string): string {
   return [
     "interface R { done: boolean }",
@@ -204,7 +191,7 @@ async function run(options: RunOptions): Promise<RunOutcome> {
 describe("CreateWorkflow run confirmation", () => {
   it("asks with a causality-graph preview and the session-scoped always-allow policy for a clean script", async () => {
     const script = cleanScript("preview");
-    analyzedScripts.length = 0;
+    const misses = getAnalyzeScriptCacheStats().misses;
 
     const outcome = await run({ name: "create-workflow-ask", script });
 
@@ -228,7 +215,7 @@ describe("CreateWorkflow run confirmation", () => {
     expect(output.causalityGraph?.steps).toHaveLength(1);
 
     // gate 与 handler 共用一次编译。
-    expect(analyzedScripts.filter((entry) => entry === script)).toHaveLength(1);
+    expect(getAnalyzeScriptCacheStats().misses - misses).toBe(1);
   });
 
   it("skips the confirmation for a script that does not typecheck and returns diagnostics", async () => {
@@ -251,7 +238,7 @@ describe("CreateWorkflow run confirmation", () => {
   for (const mode of ["yolo", "plan", "edit"] as const) {
     it(`${mode} 模式同样弹窗并携带预览`, async () => {
       const script = cleanScript(`mode-${mode}`);
-      analyzedScripts.length = 0;
+      const misses = getAnalyzeScriptCacheStats().misses;
 
       const outcome = await run({ mode, name: `create-workflow-${mode}`, script });
 
@@ -261,7 +248,7 @@ describe("CreateWorkflow run confirmation", () => {
       expect(payload.optionsPolicy).toBe("session-always-allow");
       expect(outcome.brokerRequests).toHaveLength(1);
       // 弹窗既然要出，gate 前分析在这些模式下当然也要跑；仍然只编译一次。
-      expect(analyzedScripts.filter((entry_) => entry_ === script)).toHaveLength(1);
+      expect(getAnalyzeScriptCacheStats().misses - misses).toBe(1);
       expect(outcome.result.success).toBe(true);
       expect((outcome.result.output as CreateWorkflowOutput).ok).toBe(true);
     });
@@ -455,7 +442,7 @@ describe("CreateWorkflow run confirmation", () => {
 
 // 会话免确认（docs/dynamic-workflow/launch.md「Always allow in this session」）：broker 应答带
 // sessionPermissionUpdates → 同一 PermissionService 实例内后续 CreateWorkflow 不再问；
-// 授权纯内存、绝不落项目规则；新实例（重启 / 冷恢复 / /new）从零开始。
+// 授权不落项目规则。绑定同一授权存储的实例可恢复，独立会话不自动继承。
 describe("CreateWorkflow always allow in this session", () => {
   const sessionAllow: PermissionBrokerPort = {
     async requestPermission(request) {
@@ -526,7 +513,51 @@ describe("CreateWorkflow always allow in this session", () => {
     expect(saves).toHaveLength(0);
   });
 
-  it("授权不跨 PermissionService 实例：新实例（重启 / 冷恢复）第一次照常弹窗", async () => {
+  it("会话允许在执行器重建后生效，单次允许不持久化", async () => {
+    let granted = false;
+    const grant = {
+      has: () => granted,
+      allow: () => {
+        granted = true;
+      },
+    };
+    const execute = (name: string, broker?: PermissionBrokerPort) =>
+      run({
+        name,
+        script: cleanScript(name),
+        permissionService: new PermissionService(undefined, grant),
+        ...(broker ? { broker } : {}),
+      });
+    await execute("grant-once", {
+      async requestPermission() {
+        return { decision: "allow" };
+      },
+    });
+    expect(granted).toBe(false);
+    expect((await execute("grant-session", sessionAllow)).brokerRequests).toHaveLength(1);
+    expect(granted).toBe(true);
+    const resumed = await execute("grant-resumed");
+    expect(resumed.brokerRequests).toHaveLength(0);
+    expect(resumed.result.success).toBe(true);
+  });
+
+  it("授权无法提交时不启动工作流", async () => {
+    const failed = await run({
+      name: "grant-storage-error",
+      script: cleanScript("storage"),
+      broker: sessionAllow,
+      permissionService: new PermissionService(undefined, {
+        has: () => false,
+        allow: () => {
+          throw new Error("write failed");
+        },
+      }),
+    });
+    expect(failed.result.success).toBe(false);
+    expect(failed.result.error?.type).toBe(CoreErrorType.StorageError);
+  });
+
+  it("没有绑定持久化授权的独立新会话仍需审批", async () => {
     const granted = new PermissionService(defaultPermissionConfig);
     await run({
       broker: sessionAllow,

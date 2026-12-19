@@ -12,6 +12,15 @@ export const sessionSummarySchema = z.strictObject({
   session: sessionRefSchema,
   title: z.string(),
   status: z.enum(["unknown", "idle", "running", "needs_attention"]),
+  attention: z
+    .discriminatedUnion("kind", [
+      z.strictObject({
+        kind: z.literal("approval"),
+        toolName: z.literal("CreateWorkflow").optional(),
+      }),
+      z.strictObject({ kind: z.literal("question") }),
+    ])
+    .optional(),
   availableActions: z.array(actionSchema),
   updatedAt: z.string().optional(),
   executionId: identifierSchema.optional(),

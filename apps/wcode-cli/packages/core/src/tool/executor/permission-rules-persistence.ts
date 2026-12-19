@@ -1,6 +1,6 @@
 // 权限规则的读取、持久化与授权后的落定（从 permission-flow.ts 拆出）。
 // 拆分原因：permission-flow.ts 引入 responder 竞速后超过单文件 400 行上限；这里的 helper 只与
-// 规则存取内聚（project 级写 sessionStore、会话级进内存 ruleset），与 ask 时序无关。确认窗的设置调整
+// 规则存取内聚（project 级写 sessionStore、会话级由 PermissionService 管理），与 ask 时序无关。确认窗的设置调整
 // 让 permission-flow.ts 再次逼近上限时，授权应答里的规则更新整段也搬了过来（行为不变）。
 import {
   CoreErrorType,
@@ -76,7 +76,7 @@ export async function persistProjectPermissionUpdates(
 }
 
 /**
- * 授权应答里的规则更新：先把项目级规则写盘，再把会话级规则放进内存 ruleset。写盘失败即返回工具失败
+ * 授权应答里的规则更新：先把项目级规则写盘，再提交会话级规则。写盘失败即返回工具失败
  * 结果（用户选的「始终允许」没能记住，不能当作什么都没发生），此时会话级规则也不落。
  */
 export async function applyGrantedPermissionUpdates(options: {
@@ -89,30 +89,30 @@ export async function applyGrantedPermissionUpdates(options: {
 }): Promise<ToolExecutionResult | undefined> {
   const { deps, permissionUpdates, requestId, sessionPermissionUpdates, toolCall, traceContext } =
     options;
-  if (permissionUpdates?.length) {
-    try {
+  try {
+    if (permissionUpdates?.length) {
       await persistProjectPermissionUpdates(deps, permissionUpdates, traceContext);
-    } catch (error) {
-      return createErrorResult(
-        toolCall,
-        createCoreError(CoreErrorType.StorageError, "Failed to persist project permission update", {
-          cause: error instanceof Error ? error : undefined,
-          context: {
-            requestId,
-            sessionId: deps.sessionId,
-            toolCallId: toolCall.id,
-            toolName: toolCall.name,
-          },
-          recoverable: true,
-        }),
-      );
     }
+    if (sessionPermissionUpdates?.length) {
+      deps.permissionService.grantSessionPermission(sessionPermissionUpdates);
+    }
+  } catch (error) {
+    return createErrorResult(
+      toolCall,
+      createCoreError(CoreErrorType.StorageError, "Failed to persist permission update", {
+        cause: error instanceof Error ? error : undefined,
+        context: {
+          requestId,
+          sessionId: deps.sessionId,
+          toolCallId: toolCall.id,
+          toolName: toolCall.name,
+        },
+        recoverable: true,
+      }),
+    );
   }
 
   if (sessionPermissionUpdates?.length) {
-    // 会话免确认（docs/dynamic-workflow/launch.md「Always allow in this session」）：只进内存里的会话 ruleset，
-    // 与上面的项目级持久化互不可见。
-    deps.permissionService.grantSessionPermission(sessionPermissionUpdates);
     deps.logger?.info("Session permission granted", {
       ...traceContextToLogContext(traceContext),
       event: "tool.permission.session_grant.applied",

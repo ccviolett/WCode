@@ -85,6 +85,38 @@ export function saveProjectPermissionMode(
   return input.mode;
 }
 
+// 会话回收会销毁 PermissionService。只保存明确批准的工作流许可，
+// 避免写入 fork 会复制的 session.permission 或同项目共享的项目规则。
+export function workflowGrantFor(db: DatabaseSync, id: string, workspaceKey: string) {
+  const value = JSON.stringify({ workspaceKey });
+  return {
+    has: () =>
+      Boolean(
+        db
+          .prepare(
+            "select 1 from local_setting where scope='session' and scope_id=? and namespace='permission' and key='CreateWorkflow' and schema_version=1 and value=?",
+          )
+          .get(id, value),
+      ),
+    allow: () =>
+      writeLocalSetting(db, {
+        scope: "session",
+        scopeID: id,
+        namespace: "permission",
+        key: "CreateWorkflow",
+        schemaVersion: 1,
+        time: Date.now(),
+        value,
+      }),
+  };
+}
+
+export function revokeWorkflowGrant(db: DatabaseSync, id: string): void {
+  db.prepare(
+    "delete from local_setting where scope='session' and scope_id=? and namespace='permission' and key='CreateWorkflow'",
+  ).run(id);
+}
+
 function readLocalSetting(
   db: DatabaseSync,
   input: {

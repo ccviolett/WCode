@@ -3061,6 +3061,11 @@ export class ConversationV4Gateway {
     return this.publishers.get(sessionId)?.getSnapshot().inputRouting.mode ?? null;
   }
 
+  getLiveSessionTitle(sessionId: string): string | undefined {
+    // 集中审批只读当前投影，不能为获取标题唤醒历史会话。
+    return this.publishers.get(sessionId)?.getSnapshot().meta.title ?? undefined;
+  }
+
   getSessionFollowupMode(sessionId: string): "queue" | "guide" | null {
     return this.publishers.get(sessionId)?.getSnapshot().config.followupMode ?? null;
   }

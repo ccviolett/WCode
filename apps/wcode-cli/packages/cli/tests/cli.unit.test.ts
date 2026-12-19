@@ -7215,3 +7215,33 @@ test("storage-migrate real entrypoint honors an isolated custom database and rej
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("revoke-workflow-grant only removes the requested session's permission", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "workflow-grant-"));
+  const dbPath = join(dir, "sessions.sqlite");
+  const { createSqliteSessionStore } = await import("@wcode/adapters/storage");
+  const { createSessionId } = await import("@wcode/contracts");
+  const store = await createSqliteSessionStore({ dbPath });
+  try {
+    const one = createSessionId(),
+      two = createSessionId();
+    const first = store.workflowGrantFor(one, dir),
+      second = store.workflowGrantFor(two, dir);
+    first.allow();
+    second.allow();
+    const invoke = (...args: string[]) =>
+      run(createContext(["revoke-workflow-grant", ...args]), {
+        env: { WCODE_SESSION_DB_PATH: dbPath },
+      });
+    assert.notEqual(await invoke(), 0);
+    assert.notEqual(await invoke(one, two), 0);
+    assert.equal(first.has(), true);
+    assert.equal(await invoke(one), 0);
+    assert.equal(await invoke(one), 0);
+    assert.equal(first.has(), false);
+    assert.equal(second.has(), true);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

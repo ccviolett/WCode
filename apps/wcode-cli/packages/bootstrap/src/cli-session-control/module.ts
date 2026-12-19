@@ -30,6 +30,7 @@ import {
   projectActiveSessionMessages,
 } from "../active-transcript/index.js";
 import type { CliSessionControlRuntime, CliSessionControlRuntimeOptions } from "./contract.js";
+import { page } from "./pagination.js";
 import { CliOperationObservations } from "./observation.js";
 
 export type {
@@ -38,7 +39,6 @@ export type {
   CliSessionControlRuntimeOptions,
 } from "./contract.js";
 
-const DEFAULT_PAGE_SIZE = 50;
 // 读本机会话库的列表只扫描有界窗口，避免一次把全部历史会话行解码进内存。
 const MAX_LISTED_SESSIONS = 2000;
 const DEFAULT_MAX_REQUESTS = 4096;
@@ -74,27 +74,6 @@ function scopeKey(scope: CliScope): string {
 function digest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
-function pageOffset(cursor?: string): number {
-  if (cursor === undefined) return 0;
-  if (!/^offset:(0|[1-9][0-9]*)$/.test(cursor))
-    throw new SessionControlError("invalid_input", "Invalid page cursor");
-  const offset = Number(cursor.slice("offset:".length));
-  if (!Number.isSafeInteger(offset))
-    throw new SessionControlError("invalid_input", "Invalid page cursor");
-  return offset;
-}
-function page<T>(
-  items: T[],
-  cursor?: string,
-  limit = DEFAULT_PAGE_SIZE,
-): { items: T[]; nextCursor?: string } {
-  const offset = pageOffset(cursor);
-  return {
-    items: items.slice(offset, offset + limit),
-    ...(offset + limit < items.length ? { nextCursor: `offset:${offset + limit}` } : {}),
-  };
-}
-
 export function createCliSessionControlRuntime(
   options: CliSessionControlRuntimeOptions,
 ): CliSessionControlRuntime {
@@ -299,12 +278,16 @@ export function createCliSessionControlRuntime(
     if (stored?.time.deleted)
       throw new SessionControlError("unavailable", "Session has been deleted");
     const executionId = root.app.runtime.getActiveForegroundExecutionId();
+    const attention = observations.attentionForSession(root.app.sessionId);
     return {
       session: ref(root.app.sessionId),
       title: stored?.title ?? "New session",
-      status:
-        observations.statusForSession(root.app.sessionId) ??
-        (root.app.runtime.hasActiveOrQueuedTurnWork() ? "running" : "idle"),
+      ...(attention ? { attention } : {}),
+      status: attention
+        ? "needs_attention"
+        : root.app.runtime.hasActiveOrQueuedTurnWork()
+          ? "running"
+          : "idle",
       availableActions: root.failure ? ["readSession"] : root.verified ? [...ROOT_ACTIONS] : [],
       ...(stored ? { updatedAt: new Date(stored.time.updated).toISOString() } : {}),
       ...(executionId ? { executionId } : {}),
@@ -534,21 +517,14 @@ export function createCliSessionControlRuntime(
               const { permissionSnapshot: snapshot } = input;
               await app.setMode(snapshot?.mode ?? "build");
               if (snapshot && app.getMode() !== snapshot.mode) throw new Error("Mode mismatch");
-              if (snapshot?.workflow) app.grantInheritedWorkflowPermission();
               await app.runtime.ensureSessionPersistedForExternalActivity(input.prompt, {
                 traceContext: trace(ctx, sessionId),
               });
+              if (snapshot?.workflow) app.grantInheritedWorkflowPermission();
               validate(ctx, grant);
               const first = await submit(ctx, root, input.prompt, input.requestId, grant);
-              return {
-                requestId: input.requestId,
-                creation: "created",
-                firstInput: first.admission,
-                delivery: first.delivery,
-                session: first.session,
-                operation: first.operation,
-                ...(first.reason ? { reason: first.reason } : {}),
-              };
+              const { admission, ...receipt } = first;
+              return { ...receipt, creation: "created", firstInput: admission };
             } catch (error) {
               const root = roots.get(sessionId);
               if (root) root.failure = error instanceof Error ? error.message : String(error);

@@ -24,7 +24,13 @@ export function sessionControlForRuntime(
 }
 
 /** 启动装配绑定来源与权限；工具 JSON 不能选择 surface 或重建调用者。 */
+export type WorkflowReview = { reason: string; apply: () => unknown };
 export type SessionControlBinding =
   | { kind: "cli"; control: CliSessionControl; context(): CliTrustedContext }
   // 模型工具只构造会话类调用方（有根会话）；客户端类调用方只由 App Host 构造。
-  | { kind: "app"; control: AppSessionControl; context(): AppSessionTrustedContext };
+  | {
+      kind: "app";
+      prepareWorkflowApprovals?: (ids: string[]) => WorkflowReview;
+      control: AppSessionControl;
+      context(): AppSessionTrustedContext;
+    };

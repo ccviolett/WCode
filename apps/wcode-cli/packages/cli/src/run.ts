@@ -312,6 +312,31 @@ const runWCodeProtocolCommand = async (
 };
 
 export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<number> => {
+  if (ctx.argv[0] === "revoke-workflow-grant") {
+    const id = ctx.argv[1];
+    if (ctx.argv.length !== 2 || !id?.trim() || id.startsWith("-")) {
+      ctx.stderr.write("Usage: wcode revoke-workflow-grant SESSION_ID\n");
+      return 1;
+    }
+    try {
+      const { createConfig, resolvePath } = await import("@wcode/adapters/config");
+      const { openStartupSqliteSessionStore } = await import("@wcode/adapters/storage");
+      const config = createConfig({ env: deps.env ?? process.env });
+      const store = await openStartupSqliteSessionStore({
+        dbPath: resolvePath(config.config.storage.sessionDbPath),
+      });
+      try {
+        store.revokeWorkflowGrant(id as import("@wcode/contracts").SessionId);
+      } finally {
+        store.close();
+      }
+      ctx.stdout.write("Workflow session grant cleared.\n");
+      return 0;
+    } catch {
+      ctx.stderr.write("Failed to revoke workflow session grant.\n");
+      return 1;
+    }
+  }
   if (ctx.argv[0] === STORAGE_MIGRATION_COMMAND) {
     try {
       if (ctx.argv.length !== 1) throw new Error("storage-migrate accepts no arguments");

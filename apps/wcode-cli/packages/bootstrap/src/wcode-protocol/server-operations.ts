@@ -139,7 +139,10 @@ import { createWorkspaceWCodeApp } from "./workspace-model-runtime.js";
 import { buildAppUsageSnapshot, resolveTzOffsetMs } from "./usage-stats-builder.js";
 import { createProtocolInteractionBroker } from "./interaction-broker.js";
 import { createProtocolAutomationPort } from "./automation-port.js";
-import { createAppSessionControlBinding } from "../session-control/index.js";
+import {
+  createAppSessionControlBinding,
+  prepareWorkflowApprovals,
+} from "../session-control/index.js";
 import { createProtocolOffPeakPort } from "./offpeak-port.js";
 import { createProtocolTopicResourcePort } from "./topic-resource-port.js";
 import { createProtocolBrowserControlBroker } from "./browser-control-broker.js";
@@ -2971,9 +2974,7 @@ interface LegacyGoalContinuation {
   canContinue: boolean;
 }
 
-function resolveLegacyGoalContinuation(
-  record: WCodeProtocolSessionRecord,
-): LegacyGoalContinuation {
+function resolveLegacyGoalContinuation(record: WCodeProtocolSessionRecord): LegacyGoalContinuation {
   const isPlanMode = record.app.runtime.getPlanEnabled?.() ?? record.app.getMode?.() === "plan";
   return { isPlanMode, canContinue: !isPlanMode && !record.activeAbortController };
 }
@@ -3950,12 +3951,16 @@ async function createRecord(
     (taskType === "fork" ||
       (!parentSessionId && (taskType === "interactive" || taskType === "workflow_parent")))
       ? {
-          sessionControl: createAppSessionControlBinding({
-            requestClient: context.requestClient.bind(context),
-            sessionId,
-            workspacePath: workspace.workspacePath,
-            workspaceIdentity: workspace.workspaceIdentity,
-          }),
+          sessionControl: {
+            prepareWorkflowApprovals: (ids: string[]) =>
+              prepareWorkflowApprovals(context, sessionId, ownSessionRecord, ids),
+            ...createAppSessionControlBinding({
+              requestClient: context.requestClient.bind(context),
+              sessionId,
+              workspacePath: workspace.workspacePath,
+              workspaceIdentity: workspace.workspaceIdentity,
+            }),
+          },
         }
       : {}),
     automationPort: createProtocolAutomationPort(context, () => ownSessionRecord),

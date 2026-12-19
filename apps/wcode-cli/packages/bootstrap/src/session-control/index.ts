@@ -118,3 +118,5 @@ export function createAppSessionControlBinding(
   };
   return { kind: "app", control, context };
 }
+
+export { prepareWorkflowApprovals } from "./workflow-approvals.js";

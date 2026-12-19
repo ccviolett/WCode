@@ -1430,6 +1430,8 @@ export interface SessionStorePort {
     summaryTitle: string;
   }): Promise<SessionGoal | null>;
   clearTarget(input: { sessionID: SessionId }): Promise<boolean>;
+  /** 绑定 CLI 存储、会话和工作区，判定时读取，避免跨实例撤销后继续放行。 */
+  workflowGrantFor?(id: SessionId, workspaceKey: string): { has(): boolean; allow(): void };
   getProjectPermission(projectID: ProjectId): Promise<PermissionRuleset | null>;
   saveProjectPermission(input: {
     projectID: ProjectId;

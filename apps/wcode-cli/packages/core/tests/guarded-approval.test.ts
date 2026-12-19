@@ -176,18 +176,25 @@ describe("Guarded executor authorization boundary", () => {
       if (requests) {
         await vi.waitFor(() => expect(h.broker.listPendingRequests()).toHaveLength(1));
         expect(h.handler).not.toHaveBeenCalled();
-        expect(h.broker.resolvePermission(h.requests[0]!.requestId, {
-          decision, reason: "Keep deletion fixture",
-        })).toBe(true);
+        expect(
+          h.broker.resolvePermission(h.requests[0]!.requestId, {
+            decision,
+            reason: "Keep deletion fixture",
+          }),
+        ).toBe(true);
       }
       const result = await pending;
       expect(result.success).toBe(success);
       expect(h.requests).toHaveLength(requests);
       if (requests) {
         expect(h.requests[0]).toMatchObject({
-          approvalMode: "user-once", ruleId: `safety.bash.${rule}`, input: { command },
+          approvalMode: "user-once",
+          ruleId: `safety.bash.${rule}`,
+          input: { command },
         });
-        expect(h.broker.resolvePermission(h.requests[0]!.requestId, { decision: "allow" })).toBe(false);
+        expect(h.broker.resolvePermission(h.requests[0]!.requestId, { decision: "allow" })).toBe(
+          false,
+        );
       }
       expect(h.handler).toHaveBeenCalledTimes(success ? 1 : 0);
       if (success) {
@@ -695,5 +702,102 @@ describe("CreateSession snapshot approval", () => {
       service.checkPermission(request, undefined, { deny: [{ toolName: "CreateSession" }] })
         .decision,
     ).toBe("deny");
+  });
+});
+
+describe("durable CreateWorkflow session permission", () => {
+  const workflow = {
+    toolName: "CreateWorkflow",
+    input: {},
+    mode: "yolo" as const,
+    riskLevel: "medium" as const,
+  };
+  const capability = { alwaysAsk: true };
+  it("重新装配、快照和在线撤销都读取相同授权，硬拒绝优先", () => {
+    let allowed = false;
+    const grant = {
+      has: () => allowed,
+      allow: () => {
+        allowed = true;
+      },
+    };
+    const service = new PermissionService(undefined, grant);
+    const check = (s: PermissionService) => s.checkPermission(workflow, capability).decision;
+    const snapshot = () =>
+      service.checkPermission({
+        ...workflow,
+        toolName: "CreateSession",
+        input: { inheritPermissions: true },
+      }).permissionSnapshot?.workflow;
+    expect(check(service)).toBe("ask");
+    service.grantSessionPermission([
+      {
+        type: "addRules",
+        behavior: "allow",
+        rules: [
+          { toolName: "AmendWorkflow" },
+          { toolName: "CreateWorkflow", ruleContent: "restricted" },
+        ],
+      },
+    ]);
+    expect(allowed).toBe(false);
+    service.grantSessionPermission([
+      { type: "addRules", behavior: "allow", rules: [{ toolName: "CreateWorkflow" }] },
+    ]);
+    const restored = new PermissionService(undefined, grant);
+    expect(check(restored)).toBe("allow");
+    expect(snapshot()).toBe(true);
+    expect(
+      restored.checkPermission(workflow, capability, { deny: [{ toolName: "CreateWorkflow" }] })
+        .decision,
+    ).toBe("deny");
+    allowed = false;
+    expect(check(service)).toBe("ask");
+    expect(check(restored)).toBe("ask");
+    expect(snapshot()).toBe(false);
+  });
+  it("写入失败不能留下内存授权", () => {
+    const service = new PermissionService(undefined, {
+      has: () => false,
+      allow: () => {
+        throw new Error("write failed");
+      },
+    });
+    expect(() =>
+      service.grantSessionPermission([
+        { type: "addRules", behavior: "allow", rules: [{ toolName: "CreateWorkflow" }] },
+      ]),
+    ).toThrow("write failed");
+    expect(service.checkPermission(workflow, capability).decision).toBe("ask");
+  });
+});
+
+describe("central workflow confirmation", () => {
+  it("always asks even under yolo and never copies a temporary grant", () => {
+    const service = new PermissionService();
+    const request = {
+      mode: "yolo" as const,
+      toolName: "RequestWorkflowApprovals",
+      input: { sessionIds: ["s"] },
+      riskLevel: "medium" as const,
+    };
+    expect(service.checkPermission(request)).toMatchObject({
+      decision: "ask",
+      approvalMode: "user-once",
+      optionsPolicy: "no-always-allow",
+    });
+    expect(service.checkPermission({ ...request, mode: "plan" }).decision).toBe("deny");
+    service.grantTemporaryWorkflowPermission();
+    const check = (s: PermissionService) =>
+      s.checkPermission({ ...request, toolName: "CreateWorkflow" }, { alwaysAsk: true }).decision;
+    expect(check(service)).toBe("allow");
+    expect(check(new PermissionService())).toBe("ask");
+    expect(
+      service.checkPermission({
+        ...request,
+        toolName: "CreateSession",
+        input: { inheritPermissions: true },
+      }).permissionSnapshot?.workflow,
+    ).toBe(false);
   });
 });

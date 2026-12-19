@@ -281,6 +281,10 @@ describe("v4 原生 createSession", () => {
       getMode: () => "yolo",
       runtime: {
         getSessionModelSelection: () => undefined,
+        ensureSessionPersistedForExternalActivity: async (text: string) => {
+          expect(text).toBe("start");
+          order.push("persist");
+        },
         setExecutionState: async () => {
           order.push("mode");
         },
@@ -318,7 +322,12 @@ describe("v4 原生 createSession", () => {
         "draft",
       ),
     );
-    expect(order).toEqual(["mode", ...(workflow ? ["workflow"] : []), "admit", "send"]);
+    expect(order).toEqual([
+      "mode",
+      ...(workflow ? ["persist", "workflow"] : []),
+      "admit",
+      "send",
+    ]);
   });
 
   it("带 firstInput：经原生 prompt turn 提交（draft 提升 + inputId=commandId 锚点）", async () => {

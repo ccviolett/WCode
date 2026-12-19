@@ -1,3 +1,4 @@
+import { workflowReviewInput } from "../session-control/workflow-review.js";
 import {
   CoreErrorType,
   createCoreError,
@@ -266,8 +267,22 @@ export async function resolveToolPermission(
           ));
     telemetry?.markPermissionRequested();
     let transition: PermissionResponseTransition;
+    let workflowReview: import("../session-control/contract.js").WorkflowReview | undefined;
     let resolved: PermissionBrokerResult;
     try {
+      if (toolCall.name === "RequestWorkflowApprovals") {
+        const binding = deps.sessionControl;
+        if (
+          binding?.kind !== "app" ||
+          binding.context().rootSession.sessionId !== deps.sessionId ||
+          !binding.prepareWorkflowApprovals ||
+          decision.approvalMode !== "user-once"
+        )
+          throw new Error("Workflow review unavailable");
+        const { sessionIds } = workflowReviewInput.parse(executionInput);
+        workflowReview = binding.prepareWorkflowApprovals(sessionIds);
+        decision = { ...decision, reason: workflowReview.reason };
+      }
       let outcome = await requestPermissionResponse({
         deps,
         toolCall,
@@ -317,7 +332,7 @@ export async function resolveToolPermission(
         }
       }
       if (
-        decision.permissionSnapshot &&
+        (decision.permissionSnapshot || workflowReview) &&
         (outcome.source !== "broker" ||
           outcome.result.decision === "modify" ||
           outcome.result.modifiedInput !== undefined ||
@@ -410,6 +425,7 @@ export async function resolveToolPermission(
     if (!adjusted.ok) return { allowed: false, result: adjusted.result };
     return {
       ...result,
+      ...(workflowReview ? { workflowReview } : {}),
       ...(decision.permissionSnapshot ? { permissionSnapshot: decision.permissionSnapshot } : {}),
       executionInput: adjusted.executionInput,
       permissionWaitMs,

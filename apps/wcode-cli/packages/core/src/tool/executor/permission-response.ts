@@ -15,6 +15,7 @@ export type PermissionFlowResult =
   | {
       allowed: true;
       executionInput: unknown;
+      workflowReview?: import("../session-control/contract.js").WorkflowReview;
       permissionSnapshot?: import("@wcode/session-control/contracts").SessionPermissionSnapshot;
       permissionWaitMs?: number;
       /** 确认窗里的调整中实际生效的那部分（applyInputAdjustments 的 applied）。 */
@@ -39,7 +40,7 @@ export function interpretPermissionResponse(params: {
 }): PermissionResponseTransition {
   const { deps, toolCall, entry, mode, decision, outcome, requestId } = params;
   const response = outcome.result;
-  if (mode === "guarded" || decision.permissionSnapshot)
+  if (mode === "guarded" || decision.approvalMode === "user-once")
     validatePermissionResponse(response, decision.approvalMode === "user-once");
   if (response.decision === "deny") {
     return {

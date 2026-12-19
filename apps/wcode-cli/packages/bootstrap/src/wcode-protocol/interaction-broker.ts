@@ -108,6 +108,10 @@ async function requestPermission(
   options?: RegisteredRequestOptions,
 ): Promise<PermissionBrokerResult> {
   const permissionOptions = buildProtocolPermissionOptions(request);
+  const owner =
+    request.toolName === CREATE_WORKFLOW_TOOL_NAME
+      ? context.sessions?.get(String(request.sessionId))
+      : undefined;
   // v3 反向 RPC 的选项列表：会话免确认只在 v4 投放（旧桌面回传 response 原文，认不出会话语义）。
   const legacyPermissionOptions = buildProtocolPermissionOptions({
     ...request,
@@ -148,6 +152,25 @@ async function requestPermission(
     },
     {
       ...createInteractionRegistrationOptions(request, "other"),
+      ...(!request.origin &&
+      request.toolName === CREATE_WORKFLOW_TOOL_NAME &&
+      request.optionsPolicy === "session-always-allow" &&
+      options?.claimResponse
+        ? {
+            approveWorkflow: () => {
+              const target = context.sessions.get(String(request.sessionId));
+              if (
+                !target ||
+                target !== owner ||
+                options.signal?.aborted ||
+                !options.claimResponse?.()
+              )
+                return false;
+              target.app.grantTemporaryWorkflowPermission();
+              return true;
+            },
+          }
+        : {}),
       ...(!request.origin &&
       !request.optionsPolicy &&
       options?.claimResponse &&

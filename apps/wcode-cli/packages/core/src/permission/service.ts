@@ -96,18 +96,37 @@ export interface PermissionDecisionResult {
 // Permission Service
 // -----------------------------------------------
 
+function isWorkflowGrant(rule: PermissionRuleValue): boolean {
+  return rule.toolName === "CreateWorkflow" && rule.ruleContent === undefined;
+}
+
 export class PermissionService {
-  /**
-   * 会话级 allow 规则（「Always allow in this session」）。
-   * 一个实例 = 一个 app = 一个会话，所以"随会话消亡"不需要任何额外机制：重启 / 冷恢复 / `/new`
-   * 都会造一个空的新实例。只服务 alwaysAsk gate（见 checkAlwaysAsk），普通工具的模式语义不认它。
-   */
+  // 运行时回收不代表用户撤权。持久化的 CreateWorkflow 不再同时写入内存，
+  // 否则另一个进程撤销后，旧实例仍会放行或向新根复制许可。
   private sessionRules: PermissionRuleset = { version: 1 };
 
-  constructor(private config: PermissionConfig = defaultPermissionConfig) {}
+  constructor(
+    private config: PermissionConfig = defaultPermissionConfig,
+    private readonly workflowGrant?: { has(): boolean; allow(): void },
+  ) {}
 
   grantSessionPermission(updates: PermissionUpdate[]): void {
-    this.sessionRules = applyPermissionUpdates(this.sessionRules, updates);
+    const next = applyPermissionUpdates(this.sessionRules, updates);
+    if (this.workflowGrant && next.allow?.some(isWorkflowGrant)) {
+      this.workflowGrant.allow();
+      next.allow = next.allow.filter((rule) => !isWorkflowGrant(rule));
+    }
+    this.sessionRules = next;
+  }
+
+  // 集中确认只对本实例有效，不能写入持久许可或转授给新建会话。
+  private temporaryWorkflowPermission = false;
+  grantTemporaryWorkflowPermission() {
+    this.temporaryWorkflowPermission = true;
+  }
+
+  private hasWorkflowGrant(): boolean {
+    return this.workflowGrant?.has() ?? this.sessionRules.allow?.some(isWorkflowGrant) ?? false;
   }
 
   checkPermission(
@@ -147,8 +166,9 @@ export class PermissionService {
     const planEnabled = context.planEnabled ?? context.mode === "plan";
     // 完全访问会跳过普通写工具确认，权限委派必须在该捷径前按本次调用审批。
     if (
-      context.toolName === "CreateSession" &&
-      (context.input as { inheritPermissions?: unknown } | null)?.inheritPermissions === true
+      context.toolName === "RequestWorkflowApprovals" ||
+      (context.toolName === "CreateSession" &&
+        (context.input as { inheritPermissions?: unknown } | null)?.inheritPermissions === true)
     ) {
       const { mode } = context;
       if (
@@ -165,10 +185,18 @@ export class PermissionService {
           "Permission inheritance is unavailable under the current policy",
         );
       }
-      const workflow =
-        this.sessionRules.allow?.some(
-          (rule) => rule.toolName === "CreateWorkflow" && rule.ruleContent === undefined,
-        ) ?? false;
+      if (context.toolName === "RequestWorkflowApprovals")
+        return {
+          ...this.ask(
+            context,
+            capability,
+            "session.workflowReview",
+            "Review pending workflow requests",
+          ),
+          approvalMode: "user-once",
+          optionsPolicy: "no-always-allow",
+        };
+      const workflow = this.hasWorkflowGrant();
       return {
         ...this.ask(
           context,
@@ -481,7 +509,11 @@ export class PermissionService {
     }
     // 会话免确认：阻断分支之后、ask 之前。命中即放行，不发 permission 事件、不弹窗；
     // 与 gate 本身一样不看模式（yolo / plan / build 一致）。
-    if (this.matchesProjectRules(this.sessionRules, "allow", context, capability, rulePolicy)) {
+    if (
+      (context.toolName === "CreateWorkflow" &&
+        (this.temporaryWorkflowPermission || this.hasWorkflowGrant())) ||
+      this.matchesProjectRules(this.sessionRules, "allow", context, capability, rulePolicy)
+    ) {
       return this.allow(
         context,
         capability,

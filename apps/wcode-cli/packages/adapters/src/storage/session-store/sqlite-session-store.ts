@@ -1036,6 +1036,14 @@ export class SqliteSessionStore
     return localSettingsRepository.saveProjectPermission(this.db, input);
   }
 
+  workflowGrantFor(id: SessionId, workspaceKey: string) {
+    return localSettingsRepository.workflowGrantFor(this.db, id, workspaceKey);
+  }
+
+  revokeWorkflowGrant(id: SessionId): void {
+    localSettingsRepository.revokeWorkflowGrant(this.db, id);
+  }
+
   getProjectPermissionMode(projectID: ProjectId): CollaborationMode | null {
     return localSettingsRepository.getProjectPermissionMode(this.db, projectID);
   }

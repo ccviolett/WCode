@@ -15,6 +15,7 @@ import {
   registerBuiltInTools,
   PermissionService,
 } from "@wcode/core";
+import { prepareWorkflowApprovals } from "../src/session-control/index.js";
 import { ProductProjection } from "../src/wcode-protocol-v4/index.js";
 import { V4InteractionRegistry } from "../src/wcode-protocol-v4/interaction-registry.js";
 import { V4CommandExecutor } from "../src/wcode-protocol-v4/commands/executor.js";
@@ -41,6 +42,7 @@ const questionInput = {
 function harness(
   options: {
     onVisible?: (id: string, registry: V4InteractionRegistry) => void;
+    review?: boolean;
     clientError?: number;
     clientResponse?: () => PermissionBrokerResult;
   } = {},
@@ -62,9 +64,10 @@ function harness(
     completedAt: new Date(),
   }));
   const registry = createToolRegistry();
-  registerBuiltInTools(registry);
+  registerBuiltInTools(registry, options.review ? { sessionControlKind: "app" } : {});
   const saveProjectPermission = vi.fn();
   const context = {
+    sessions: new Map(),
     v4Interactions: interactions,
     // 真正的 broker 在问答登记前读取持久化元数据；测试保留这个异步边界。
     deps: { sessionStore: { sessionEntries: async () => [] } },
@@ -86,7 +89,29 @@ function harness(
       });
     },
   } as unknown as WCodeProtocolAgentServerContext;
+  const rootSession = { kind: "app" as const, sessionId, workspacePath: "/sample" };
+  const record = {
+    workspace: { workspacePath: "/sample" },
+    appControlEnabled: true,
+    taskType: "interactive" as const,
+  };
+  context.sessions.set(sessionId, record as never);
   const executor = createToolExecutor({
+    ...(options.review
+      ? {
+          sessionControl: {
+            kind: "app" as const,
+            control: {} as never,
+            context: () => ({
+              rootSession,
+              callerId: sessionId,
+              allowedScopes: [{ ...rootSession, scope: "workspace" as const }],
+            }),
+            prepareWorkflowApprovals: (ids: string[]) =>
+              prepareWorkflowApprovals(context, sessionId, context.sessions.get(sessionId), ids),
+          },
+        }
+      : {}),
     mode: "guarded",
     workingDirectory: process.cwd(),
     sessionId,
@@ -131,6 +156,7 @@ function harness(
     signal?: AbortSignal,
   ) => executor.execute({ id: createToolCallId("guarded-wire-tool"), name, input }, { signal });
   return {
+    context,
     run,
     answer,
     interactions,
@@ -284,4 +310,61 @@ describe("Guarded real executor → protocol broker → V4 command → result", 
     expect(h.execution).not.toHaveBeenCalled();
     expect(h.interactions.has(id)).toBe(false);
   });
+});
+
+it.each(["allowOnce", "deny", "cancel"])(
+  "reviews an existing workflow through a real broker: %s",
+  async (choice) => {
+    const h = harness({ review: true });
+    const grantTemporaryWorkflowPermission = vi.fn();
+    h.context.sessions.set("child", {
+      app: { grantTemporaryWorkflowPermission },
+      taskType: "interactive",
+      workspace: { workspacePath: "/sample" },
+    } as never);
+    const target = createProtocolInteractionBroker(h.context).requestPermission(
+      {
+        toolName: "CreateWorkflow",
+        sessionId: "child",
+        requestId: "pending-child",
+        toolCallId: "workflow",
+        optionsPolicy: "session-always-allow",
+        input: {},
+        mode: "yolo",
+      } as never,
+      { claimResponse: () => true },
+    );
+    const controller = new AbortController();
+    const result = h.run("RequestWorkflowApprovals", { sessionIds: ["child"] }, controller.signal);
+    await vi.waitFor(() => expect(h.projection.getSnapshot().pendingInteractions).toHaveLength(1));
+    const item = h.projection.getSnapshot().pendingInteractions[0]!;
+    expect(item.payload).toMatchObject({
+      kind: "permission",
+      summary: expect.stringContaining("1. 未命名会话（child）"),
+    });
+    expect(grantTemporaryWorkflowPermission).not.toHaveBeenCalled();
+    if (choice === "cancel") controller.abort();
+    else await h.answer(h.requests[1]!.requestId, { optionId: choice });
+    const r = await result;
+    expect(r.success, JSON.stringify(r)).toBe(choice === "allowOnce");
+    expect(grantTemporaryWorkflowPermission).toHaveBeenCalledTimes(choice === "allowOnce" ? 1 : 0);
+    if (choice !== "allowOnce")
+      expect(h.interactions.resolve("pending-child", { optionId: "deny" }, "child")).toBe(true);
+    expect((await target).decision).toBe(choice === "allowOnce" ? "allow" : "deny");
+    expect(h.saveProjectPermission).not.toHaveBeenCalled();
+  },
+);
+
+it("rejects model-supplied approvals, duplicate targets and empty reviews before asking", async () => {
+  const h = harness({ review: true });
+  for (const input of [
+    { sessionIds: ["child"], approved: true },
+    { sessionIds: ["child", "child"] },
+    { sessionIds: ["missing"] },
+  ]) {
+    const result = await h.run("RequestWorkflowApprovals", input);
+    expect(result.success).toBe(false);
+  }
+  expect(h.requests).toHaveLength(0);
+  expect(h.projection.getSnapshot().pendingInteractions).toEqual([]);
 });

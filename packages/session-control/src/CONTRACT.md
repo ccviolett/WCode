@@ -20,3 +20,5 @@
 - read/send/create/fork 不导航；archive 不停止执行。navigation 缺席只使 open 返回 unavailable。模型、Provider、组织归属和真实 UI 执行仍由生产 owner 管理。
 
 `test` 使用包内 Node 配置与空 setupFiles，`typecheck` 独立执行。测试使用手动 deadline、deferred 和可控 feed，无真实进程、文件、网络或定时器。核心单测不证明跨进程 owner、RPC 原子授权或桌面/手机导航；这些由生产适配器集成与 E2E 验证。
+
+- 会话摘要可附带只读 attention（approval 或 question）。仅在有实时证据且状态为 needs_attention 时展示，缺失不等于已经批准。只公开明确的 CreateWorkflow 工具分类，不返回审批内容或凭证。

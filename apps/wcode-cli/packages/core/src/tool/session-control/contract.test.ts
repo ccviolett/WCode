@@ -6,8 +6,8 @@ describe("session control tool contract", () => {
     const cli = sessionControlToolsByKind.cli.map((entry) => entry.metadata.name);
     const app = sessionControlToolsByKind.app.map((entry) => entry.metadata.name);
     expect(cli).toHaveLength(8);
-    expect(app).toHaveLength(12);
+    expect(app).toHaveLength(13);
     expect(cli.every((name) => app.includes(name))).toBe(true);
-    expect(new Set(sessionControlTools.map((entry) => entry.metadata.name)).size).toBe(12);
+    expect(new Set(sessionControlTools.map((entry) => entry.metadata.name)).size).toBe(13);
   });
 });

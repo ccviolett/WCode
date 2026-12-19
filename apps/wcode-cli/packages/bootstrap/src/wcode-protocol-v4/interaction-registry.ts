@@ -67,6 +67,7 @@ export type V4InteractionAutoResolution =
 export interface V4InteractionRegistrationOptions {
   sessionId: string;
   kind: "askUserQuestion" | "pluginInstall" | "other";
+  approveWorkflow?: () => boolean;
   fullAccess?: (mode: "guarded" | "yolo") => Promise<void>;
   initialAutoResolution?: V4InteractionAutoResolution;
   onAutoResolutionUpdated?: (state: V4InteractionAutoResolution) => void | Promise<void>;
@@ -181,6 +182,24 @@ export class V4InteractionRegistry {
     this.remove(interactionId, entry);
     entry.resolve(answer);
     return true;
+  }
+
+  workflowRequests(sessionId: string) {
+    return [...this.pending].flatMap(([requestId, entry]) => {
+      const claim = entry.options?.approveWorkflow;
+      if (!claim || entry.options?.sessionId !== sessionId) return [];
+      return [
+        {
+          requestId,
+          approve: () => {
+            // 重登、并发回复或原请求取消后，旧审批不能转用到下一次工作流。
+            if (this.pending.get(requestId) !== entry || entry.fullAccessPending || !claim())
+              return false;
+            return this.resolve(requestId, { optionId: "allowOnce" }, sessionId);
+          },
+        },
+      ];
+    });
   }
 
   /** 带权限副作用的应答只对已登记的同 session 能力开放；失败保留请求供重试。 */

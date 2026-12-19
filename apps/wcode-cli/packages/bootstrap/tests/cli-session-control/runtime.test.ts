@@ -133,8 +133,23 @@ describe("CLI session control runtime", () => {
     expect(result.firstInput).toBe("accepted");
     const app = await f.createRootApp.mock.results[1]!.value;
     expect(app.getMode()).toBe("yolo");
+    const target = app.sessionId;
+    expect(await f.store.readTarget({ sessionID: target })).toBeNull();
+    const active = f.store.workflowGrantFor(target, f.cwd);
+    expect(active.has()).toBe(true);
+    expect(f.store.workflowGrantFor(f.caller.sessionId, f.cwd).has()).toBe(false);
+    expect(f.store.workflowGrantFor(target, "other-workspace").has()).toBe(false);
+    const reopened = await createSqliteSessionStore({ dbPath: join(f.cwd, "sessions.sqlite") });
+    try {
+      expect(reopened.workflowGrantFor(target, f.cwd).has()).toBe(true);
+      reopened.revokeWorkflowGrant(target);
+      expect(active.has()).toBe(false);
+    } finally {
+      reopened.close();
+    }
     expect(await f.manager.control.createSession(f.ctx, input)).toEqual(result);
     expect(f.createRootApp).toHaveBeenCalledTimes(2);
+    expect(active.has()).toBe(false);
   });
   it("creates an independent root, admits once and waits for the matching real execution", async () => {
     const entered = deferred<void>();

@@ -11,6 +11,7 @@ import type {
   OperationFeed,
   OperationSnapshot,
   OperationStatus,
+  SessionSummary,
   OperationUpdate,
 } from "@wcode/session-control/contracts";
 
@@ -27,10 +28,13 @@ const RELEVANT_EVENTS = new Set<string>([
   SessionEventType.PermissionResolved,
   SessionEventType.PermissionDenied,
   SessionEventType.WorkspaceHookReviewSettled,
+  SessionEventType.WorkspaceHookReviewSuperseded,
   SessionEventType.ToolCallResult,
 ]);
 
+type Attention = NonNullable<SessionSummary["attention"]>;
 export interface ObservedInput {
+  pending?: Map<string, { attention: Attention; requestId?: string }>;
   snapshot: OperationSnapshot<CliSessionRef>;
   turnId?: string;
   readonly done: Promise<void>;
@@ -42,7 +46,6 @@ export interface ObservedInput {
 export class CliOperationObservations {
   private readonly inputs = new Map<string, ObservedInput>();
   private readonly byTurn = new Map<string, ObservedInput>();
-  private readonly attention = new Set<string>();
   constructor(private readonly epoch: string) {}
 
   register(operation: CliOperationRef): ObservedInput {
@@ -78,10 +81,8 @@ export class CliOperationObservations {
     };
     for (const listener of input.listeners)
       listener({ type: "snapshot", snapshot: input.snapshot });
-    if (status === "needs_attention")
-      this.attention.add(input.snapshot.operation.session.sessionId);
-    else this.attention.delete(input.snapshot.operation.session.sessionId);
     if (TERMINAL.has(status)) {
+      input.pending = undefined;
       input.settle();
       if (input.turnId)
         this.byTurn.delete(
@@ -119,28 +120,72 @@ export class CliOperationObservations {
     } else if (event.type === SessionEventType.TurnError) {
       // Core turn.ts 的 catch 在所有 retry 结束后写 TurnError 并 reject completion；ModelError 不在此列。
       this.update(input, "failed");
-    } else if (
-      event.type === SessionEventType.PermissionRequested ||
-      event.type === SessionEventType.WorkspaceHookReviewRequested
-    ) {
-      this.update(input, "needs_attention", { attention: { kind: "approval" } });
-    } else if (
-      event.type === SessionEventType.ToolCallStarted &&
-      payload.toolName === "AskUserQuestion"
-    ) {
-      this.update(input, "needs_attention", { attention: { kind: "question" } });
-    } else if (
-      event.type === SessionEventType.PermissionResolved ||
-      event.type === SessionEventType.PermissionDenied ||
-      event.type === SessionEventType.WorkspaceHookReviewSettled ||
-      event.type === SessionEventType.ToolCallResult
-    ) {
-      if (input.snapshot.status === "needs_attention") this.update(input, "running");
+    } else {
+      // 并发工具的结束事件不代表当前审批已处理。只结算对应调用，保留同轮其他等待。
+      const pending = (input.pending ??= new Map());
+      const id = payload.toolCallId;
+      const req = typeof payload.requestId === "string" ? payload.requestId : undefined;
+      if (event.type === SessionEventType.WorkspaceHookReviewRequested) {
+        const review = payload.request as { interactionId?: string } | undefined;
+        if (!review?.interactionId) return;
+        pending.set("hook:" + review.interactionId, { attention: { kind: "approval" } });
+      } else if (
+        event.type === SessionEventType.WorkspaceHookReviewSettled ||
+        event.type === SessionEventType.WorkspaceHookReviewSuperseded
+      ) {
+        if (!pending.delete("hook:" + payload.interactionId)) return;
+      } else if (typeof id !== "string") return;
+      else if (event.type === SessionEventType.PermissionRequested) {
+        pending.set("approval:" + id, {
+          requestId: req,
+          attention: {
+            kind: "approval",
+            ...(payload.toolName === "CreateWorkflow"
+              ? { toolName: "CreateWorkflow" as const }
+              : {}),
+          },
+        });
+      } else if (
+        event.type === SessionEventType.ToolCallStarted &&
+        payload.toolName === "AskUserQuestion"
+      ) {
+        pending.set("question:" + id, { attention: { kind: "question" } });
+      } else if (event.type === SessionEventType.ToolCallResult) {
+        if (!pending.delete("question:" + id)) return;
+      } else if (
+        event.type === SessionEventType.PermissionResolved ||
+        event.type === SessionEventType.PermissionDenied
+      ) {
+        const previous = pending.get("approval:" + id);
+        if (!previous || (req && previous.requestId && req !== previous.requestId)) return;
+        pending.delete("approval:" + id);
+      } else return;
+      const attention = this.currentAttention(input);
+      if (attention) this.update(input, "needs_attention", { attention: { kind: attention.kind } });
+      else this.update(input, "running");
     }
   }
 
-  statusForSession(sessionId: string): "needs_attention" | undefined {
-    return this.attention.has(sessionId) ? "needs_attention" : undefined;
+  private currentAttention(input: ObservedInput): Attention | undefined {
+    let question: Attention | undefined;
+    for (const item of input.pending?.values() ?? []) {
+      if (item.attention.kind === "approval" && item.attention.toolName === "CreateWorkflow")
+        return item.attention;
+      if (question?.kind !== "approval") question = item.attention;
+    }
+    return question;
+  }
+
+  attentionForSession(sessionId: string): Attention | undefined {
+    // 仅查询当前 owner 的活跃轮，排队中的下一条命令不覆盖等待状态。
+    for (const input of this.byTurn.values()) {
+      if (
+        input.snapshot.operation.session.sessionId === sessionId &&
+        input.snapshot.status === "needs_attention"
+      )
+        return this.currentAttention(input);
+    }
+    return undefined;
   }
 
   open(operation: CliOperationRef, signal: AbortSignal): OperationFeed<CliSessionRef> {
@@ -217,6 +262,7 @@ export class CliOperationObservations {
   }
 
   close(): void {
+    this.byTurn.clear();
     for (const input of this.inputs.values()) {
       for (const listener of input.listeners)
         listener({

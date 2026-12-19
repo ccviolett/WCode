@@ -237,6 +237,9 @@ export function purgeSessions(db: DatabaseSync, sessionIDs: readonly SessionId[]
   try {
     for (const chunk of chunked(ids)) {
       const marks = chunk.map(() => "?").join(",");
+      db.prepare(
+        `delete from local_setting where scope='session' and namespace='permission' and key='CreateWorkflow' and scope_id in (${marks})`,
+      ).run(...chunk);
       db.prepare(`delete from input_history where session_id in (${marks})`).run(...chunk);
       db.prepare(`delete from dwf_run where parent_session_id in (${marks})`).run(...chunk);
       db.prepare(`delete from workflow_run where parent_session_id in (${marks})`).run(...chunk);

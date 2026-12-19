@@ -539,12 +539,21 @@ export async function createWCodeApp(options: WCodeAppOptions): Promise<WCodeApp
           }
         : {}),
     });
-    const permissionService = new PermissionService({
-      allowedTools: new Set(configResult.config.permission.allowedTools),
-      autoApproveHighRisk: configResult.config.permission.autoApproveHighRisk,
-      disallowedTools: new Set(configResult.config.permission.disallowedTools),
-      allowMediumRiskInAutoMode: configResult.config.permission.allowMediumRiskInAuto,
-    });
+    const permissionService = new PermissionService(
+      {
+        allowedTools: new Set(configResult.config.permission.allowedTools),
+        autoApproveHighRisk: configResult.config.permission.autoApproveHighRisk,
+        disallowedTools: new Set(configResult.config.permission.disallowedTools),
+        allowMediumRiskInAutoMode: configResult.config.permission.allowMediumRiskInAuto,
+      },
+      sessionStore.workflowGrantFor?.(
+        sessionId,
+        options.runtimeConfig?.workspaceIdentity?.trim() ||
+          options.runtimeConfig?.memory?.workspaceIdentity?.trim() ||
+          options.runtimeConfig?.workspacePath ||
+          workingDirectory,
+      ),
+    );
     const inputHistoryStore = options.inputHistoryStore ?? asInputHistoryStore(sessionStore);
     const artifactStore =
       options.artifactStore ??
@@ -1397,6 +1406,7 @@ export async function createWCodeApp(options: WCodeAppOptions): Promise<WCodeApp
           accepted: false as const,
           reasonCode: "workspace_hooks_require_trust_capable_host" as const,
         }),
+      grantTemporaryWorkflowPermission: () => permissionService.grantTemporaryWorkflowPermission(),
       grantInheritedWorkflowPermission: () =>
         permissionService.grantSessionPermission(buildSessionPermissionUpdates("CreateWorkflow")),
       // Settings pretrust 写盘后由 server 按 workspace 调用：重载 Trust store 到本

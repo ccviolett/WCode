@@ -80,8 +80,8 @@ export interface PermissionBrokerResult {
   modifiedInput?: unknown;
   permissionUpdates?: PermissionUpdate[];
   /**
-   * Session-scoped grants ("Always allow in this session"). Applied to the runtime's
-   * in-memory session ruleset only; never persisted with `permissionUpdates`. Synthesized
+   * Session-scoped grants ("Always allow in this session"). Only unconditional
+   * CreateWorkflow allows survive resume, isolated from project rules. Synthesized
    * by the broker on the answer side because the wire option schema is strict.
    */
   sessionPermissionUpdates?: PermissionUpdate[];
