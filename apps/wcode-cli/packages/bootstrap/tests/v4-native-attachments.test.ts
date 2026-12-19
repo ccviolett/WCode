@@ -533,7 +533,25 @@ describe("gateway v4 chunked attachment transaction", () => {
     });
   });
 
-  it("20MiB+1 在 begin/staging 前拒绝，不触碰宿主钩子", async () => {
+  it("普通文件允许 512 MiB，超出一字节拒绝", async () => {
+    const gateway = makeGateway({ putSessionAttachment: vi.fn() });
+    const params = begin(new Uint8Array(), {
+      fileName: "bundle.zip",
+      mime: "application/zip",
+      totalBytes: 512 * 1024 * 1024,
+      totalChunks: 1366,
+    });
+    await expect(gateway.attachmentBegin(params)).resolves.toMatchObject({ state: "staging" });
+    await expect(
+      gateway.attachmentBegin({
+        ...params,
+        uploadId: "oversize",
+        totalBytes: params.totalBytes + 1,
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("图片 20MiB+1 在 begin/staging 前拒绝，不触碰宿主钩子", async () => {
     const put = vi.fn();
     const gateway = makeGateway({ putSessionAttachment: put });
     await expect(
@@ -777,13 +795,15 @@ describe("gateway v4 chunked attachment transaction", () => {
       mime: "application/zip",
       bytes: 4,
     };
-    const read = vi.fn().mockImplementation((_sessionId: string, input: { ref: string }) =>
-      Promise.resolve(
-        input.ref === json.ref
-          ? { bytes: Buffer.from("{}"), mediaType: "application/json" }
-          : { bytes: Buffer.from("# Title"), mediaType: "text/markdown" },
-      ),
-    );
+    const read = vi
+      .fn()
+      .mockImplementation((_sessionId: string, input: { ref: string }) =>
+        Promise.resolve(
+          input.ref === json.ref
+            ? { bytes: Buffer.from("{}"), mediaType: "application/json" }
+            : { bytes: Buffer.from("# Title"), mediaType: "text/markdown" },
+        ),
+      );
     const gateway = makeGateway({ readSessionAttachment: read });
     ingestAttachmentRow(gateway, [markdown, json, zip]);
     const request = {

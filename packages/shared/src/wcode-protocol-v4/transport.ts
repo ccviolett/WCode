@@ -7,6 +7,7 @@ import { z } from "zod";
 import { APP_USAGE_RANGES, appUsageSnapshotSchema } from "../usage-stats.js";
 import { wcodeWorkspaceRefSchema } from "../wcode-protocol-legacy-types.js";
 import {
+  attachmentUploadLimit,
   PROTOCOL_V4_LIMITS,
   V4_WIRE_PROTOCOL_VERSION,
   conversationRowTargetSchema,
@@ -924,12 +925,15 @@ export const v4AttachmentBeginParamsSchema = z
       .min(3)
       .max(255)
       .regex(/^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$/),
-    totalBytes: z.number().int().min(0).max(PROTOCOL_V4_LIMITS.attachmentMaxBytes),
+    totalBytes: z.number().int().min(0).max(PROTOCOL_V4_LIMITS.attachmentFileMaxBytes),
     totalChunks: z.number().int().min(0).max(PROTOCOL_V4_LIMITS.attachmentUploadMaxChunks),
     checksum: v4AttachmentChecksumSchema,
   })
   .strict()
   .superRefine((value, context) => {
+    if (value.totalBytes > attachmentUploadLimit(value.mime)) {
+      context.addIssue({ code: "custom", message: "proto.payloadTooLarge", path: ["totalBytes"] });
+    }
     if ((value.totalBytes === 0) !== (value.totalChunks === 0)) {
       context.addIssue({
         code: "custom",

@@ -401,7 +401,7 @@ UI high-level put(bytes)
   Channel method/header 和 trusted carrier 留足 envelope 空间；协议硬上限仍是 512 KiB decoded。
 - renderer→host Channel request 与 host→CLI NDJSON request 都按实际参数计量；任一超过 1 MiB 立即
   `proto.frameTooLarge`，不能把 oversized request 交给下层 relay 再拆。
-- CLI staging 只持 decoded bytes，受 `20 MiB/upload`、active upload 数量和全局 staged bytes 三个硬限额；
+- CLI staging 只持 decoded bytes，受 `普通文件 512 MiB/upload，图片、音视频和 PDF 20 MiB/upload`、active upload 数量和全局 staged bytes 三个硬限额；
   duplicate chunk 只保留 digest/既有 bytes，不重复计账。
 - trusted `connectionId` 参与 upload key。`closed` 清该 connection，`disposeSession` 清该 session，
   TTL 清过期 transaction，CLI restart 由进程内存自然清空；这些清理都不生成 artifact。
@@ -429,7 +429,7 @@ RPC 的 ACK、心跳与短断重放只负责探测和换管道：同一条卡死
 - overflow 后只发最新 snapshot；
 - 单条大 delta 超过 1 MiB 但不超过 snapshot 上界时继续发 deltas（不整份替换），客户端终态与全量重放一致；buffer 超过 snapshot 上界时仍降级；
 - 两个 connection 同订阅同 session 时，慢手机 resync 不影响桌面，且手机链路从不出现桌面 `subscriptionId`。
-- attachment 20 MiB exactly、20 MiB+1 pre-admission reject、逐片 Channel/NDJSON envelope `<=1 MiB`，
+- attachment 普通文件 512 MiB（384 KiB × 1366 片，末片不足一片），媒体和 PDF 20 MiB，各自上限 +1 字节 pre-admission reject、逐片 Channel/NDJSON envelope `<=1 MiB`，
   以及 empty/missing/future/duplicate-conflict/checksum/ACK-loss/abort/TTL/close/restart 清理。
 
 这些边界是协议正确性门禁，不是性能调优项。

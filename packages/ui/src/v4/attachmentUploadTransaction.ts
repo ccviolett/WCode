@@ -1,6 +1,7 @@
 import { BufferWriter, serialize } from "@wcode/rpc";
 import { ServiceChannels } from "@wcode/shared";
 import {
+  attachmentUploadLimit,
   PROTOCOL_V4_LIMITS,
   type V4AttachmentBeginResult,
   type V4AttachmentChunkResult,
@@ -34,6 +35,10 @@ export interface AttachmentUploadProgress {
   uploadedBytes: number;
   totalBytes: number;
 }
+
+export type AttachmentUploadInput =
+  | V4AttachmentPutParams
+  | (Omit<V4AttachmentPutParams, "dataBase64"> & { file: File });
 
 export interface AttachmentUploadOptions {
   signal?: AbortSignal;
@@ -88,8 +93,13 @@ function encodeBase64(bytes: Uint8Array): string {
 
 async function checksum(bytes: Uint8Array): Promise<string> {
   if (!globalThis.crypto?.subtle) throw new Error("fault.attachment.checksumUnavailable");
-  // WebCrypto 的 BufferSource 要求 ArrayBuffer；复制也避免调用期间底层 view 被复用。
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", Uint8Array.from(bytes).buffer);
+  // 上传事务独占字节，避免大文件在 WebCrypto 调用前再复制一份。
+  const digest = await globalThis.crypto.subtle.digest(
+    "SHA-256",
+    bytes.buffer instanceof ArrayBuffer
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : Uint8Array.from(bytes),
+  );
   const hex = [...new Uint8Array(digest)]
     .map((value) => value.toString(16).padStart(2, "0"))
     .join("");
@@ -122,15 +132,20 @@ function assertAttachmentChannelRequest(method: string, params: unknown): void {
 export async function uploadAttachmentTransaction(
   agent: AttachmentUploadAgent,
   workspace: AttachmentUploadWorkspace,
-  input: V4AttachmentPutParams,
+  input: AttachmentUploadInput,
   options: AttachmentUploadOptions = {},
 ): Promise<V4AttachmentPutResult> {
   throwIfAborted(options.signal);
-  const decodedBytes = decodedBase64ByteLength(input.dataBase64);
-  if (decodedBytes > PROTOCOL_V4_LIMITS.attachmentMaxBytes) {
+  const decodedBytes =
+    "file" in input ? input.file.size : decodedBase64ByteLength(input.dataBase64);
+  if (decodedBytes > attachmentUploadLimit(input.mime)) {
     throw new Error("proto.payloadTooLarge");
   }
-  const bytes = decodeBase64(input.dataBase64);
+  const bytes =
+    "file" in input
+      ? new Uint8Array(await input.file.arrayBuffer())
+      : decodeBase64(input.dataBase64);
+  throwIfAborted(options.signal);
   if (bytes.byteLength !== decodedBytes) throw new Error("proto.invalidBase64");
   const uploadId = createUploadId();
   const common = { ...workspace, sessionId: input.sessionId, uploadId };

@@ -8,16 +8,15 @@
 // - textContent（无路径文本，web 回退面）→ 编码后同走 put；
 // - 三者皆无（元信息-only）→ 丢弃并告警（无内容可发，不伪造引用）。
 import type { WCodePromptAttachment } from "@wcode/shared";
-import type {
-  AttachmentRef,
-  V4AttachmentPutParams,
-  V4AttachmentPutResult,
-} from "@wcode/shared/wcode-protocol-v4";
+import type { AttachmentRef, V4AttachmentPutResult } from "@wcode/shared/wcode-protocol-v4";
 import { logger } from "@/logger.js";
-import type { AttachmentUploadOptions } from "@/v4/attachmentUploadTransaction.js";
+import type {
+  AttachmentUploadInput,
+  AttachmentUploadOptions,
+} from "@/v4/attachmentUploadTransaction.js";
 
 export type AttachmentPutFn = (
-  params: V4AttachmentPutParams,
+  params: AttachmentUploadInput,
   options?: AttachmentUploadOptions,
 ) => Promise<V4AttachmentPutResult>;
 
@@ -40,7 +39,7 @@ function base64ByteLength(dataBase64: string): number {
 export async function uploadComposerAttachment(
   put: AttachmentPutFn,
   sessionId: string,
-  attachment: WCodePromptAttachment,
+  attachment: WCodePromptAttachment & { uploadFile?: File },
   options?: AttachmentUploadOptions,
 ): Promise<AttachmentRef | null> {
   const fileName = attachment.filename;
@@ -62,6 +61,10 @@ export async function uploadComposerAttachment(
       mime,
       bytes: sizeBytes ?? 0,
     };
+  }
+  if (attachment.uploadFile) {
+    const { ref } = await put({ sessionId, fileName, mime, file: attachment.uploadFile }, options);
+    return { ...source, ref, fileName, mime, bytes: attachment.uploadFile.size };
   }
   const dataBase64 =
     "dataBase64" in attachment && attachment.dataBase64

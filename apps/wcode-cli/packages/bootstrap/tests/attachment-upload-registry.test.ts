@@ -66,14 +66,14 @@ describe("AttachmentUploadRegistry hard bounds", () => {
     ).toThrow("fault.attachment.beginConflict");
   });
 
-  it("全局 decoded staging 64MiB 正好可用，后一字节拒绝", () => {
+  it("全局 decoded staging 512MiB 正好可用，后一字节拒绝", () => {
     const registry = new AttachmentUploadRegistry({
       now: () => 0,
       putSessionAttachment: vi.fn(async () => ({ ref: "unused" })),
     });
     const chunkBytes = PROTOCOL_V4_LIMITS.attachmentChunkMaxBytes;
     const chunkBase64 = Buffer.alloc(chunkBytes).toString("base64");
-    const bytesPerUpload = 16 * 1024 * 1024;
+    const bytesPerUpload = 128 * 1024 * 1024;
     const chunksPerUpload = bytesPerUpload / chunkBytes;
     for (let uploadIndex = 0; uploadIndex < 4; uploadIndex += 1) {
       const uploadId = `capacity-${uploadIndex}`;

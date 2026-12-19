@@ -1478,8 +1478,8 @@ attachment/begin {
   sessionId: string;
   fileName: string;
   mime: string;
-  totalBytes: number;           // 0..20 MiB
-  totalChunks: number;
+  totalBytes: number;           // 普通文件最大 512 MiB，图片、音视频和 PDF 最大 20 MiB
+  totalChunks: number;         // 最多 1366 片，CLI 全局暂存 512 MiB
   checksum: `sha256:${string}`;
 } -> { uploadId: string; state: "staging"; nextChunkIndex: number }
    | { uploadId: string; state: "committed"; nextChunkIndex: number; ref: string }
@@ -1680,7 +1680,7 @@ type ConversationTelemetryFact = ConversationTelemetryFactBase &
 | command 客户端 pending TTL                | 24h                                                                       | C-02                  |
 | 服务端内存幂等表                          | 每 session 512 条 LRU + transcript/marker/child/discarded 兜底            | §6.2/§7.3             |
 | query 超时                                | conversation 域 10s；workspace 部署类操作由该域自定义（G-14）             | §7                    |
-| attachment 单个上限 / 未引用 TTL          | 20 MiB / 24h                                                              | §6.5                  |
+| attachment 单个上限 / 未引用 TTL          | 普通文件 512 MiB，媒体和 PDF 20 MiB / 24h                                                              | §6.5                  |
 
 ---
 

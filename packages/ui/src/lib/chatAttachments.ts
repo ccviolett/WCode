@@ -332,7 +332,7 @@ export function revokeChatComposerAttachment(attachment: ChatComposerAttachment)
 
 export async function serializeChatComposerAttachment(
   attachment: ChatComposerAttachment,
-): Promise<WCodePromptAttachment> {
+): Promise<WCodePromptAttachment & { uploadFile?: File }> {
   const mimeType = normalizeComposerMimeType(
     attachment.mimeType || inferAttachmentMimeType(attachment.filename),
     attachment.filename,
@@ -446,6 +446,19 @@ export async function serializeChatComposerAttachment(
     };
   }
 
+  // 512 MiB 文件整串转 Base64 会超过浏览器字符串上限，交给上传事务逐片编码。
+  if (attachment.file && attachment.file.size > PROTOCOL_V4_LIMITS.attachmentMaxBytes) {
+    return {
+      kind: "file",
+      filename: attachment.filename,
+      mimeType,
+      sizeBytes: attachment.file.size,
+      uploadFile: attachment.file,
+      ...(attachment.sourceKind
+        ? { sourceKind: attachment.sourceKind, messageCount: attachment.messageCount }
+        : {}),
+    };
+  }
   const textContent =
     attachment.file && isTextLikeAttachment(attachment)
       ? await readAttachmentText(attachment.file)
@@ -455,11 +468,7 @@ export async function serializeChatComposerAttachment(
   // 发送时被 uploadComposerAttachment 判为 null 并报「附件缺少可读取内容」。
   const inlineBase64 =
     textContent === undefined && attachment.file
-      ? attachment.sizeBytes > PROTOCOL_V4_LIMITS.attachmentMaxBytes
-        ? (() => {
-            throw new Error("proto.payloadTooLarge");
-          })()
-        : await readAttachmentBase64(attachment)
+      ? await readAttachmentBase64(attachment)
       : undefined;
   return {
     kind: "file",

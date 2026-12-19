@@ -82,6 +82,7 @@ export const PROTOCOL_V4_LIMITS = {
   commandPendingTtlMs: 24 * 60 * 60 * 1000,
   idempotencyTablePerSession: 512,
   conversationQueryTimeoutMs: 10_000,
+  attachmentFileMaxBytes: 512 * 1024 * 1024,
   attachmentMaxBytes: 20 * 1024 * 1024,
   attachmentChunkMaxBytes: 512 * 1024,
   attachmentPreviewMaxBytes: VIDEO_INPUT_MAX_BYTES,
@@ -93,9 +94,9 @@ export const PROTOCOL_V4_LIMITS = {
   attachmentPreviewMaxChunks: VIDEO_INPUT_MAX_BYTES / (512 * 1024),
   attachmentReadCacheMaxBytes: VIDEO_INPUT_MAX_BYTES,
   attachmentReadCacheTtlMs: 30_000,
-  attachmentUploadMaxChunks: 64,
+  attachmentUploadMaxChunks: Math.ceil((512 * 1024) / 384),
   attachmentUploadMaxConcurrent: 16,
-  attachmentUploadMaxStagedBytes: 64 * 1024 * 1024,
+  attachmentUploadMaxStagedBytes: 512 * 1024 * 1024,
   attachmentUploadTtlMs: 5 * 60_000,
   attachmentUnreferencedTtlMs: 24 * 60 * 60 * 1000,
 } as const;
@@ -107,3 +108,10 @@ export const PROTOCOL_V4_LIMITS = {
  * 之后的反向请求被 Host 以"不属于本 CLI"拒绝，任务无法打开或发送。
  */
 export const v4ColdResumeWorkspaceSchema = wcodeWorkspaceRefSchema.optional();
+
+export function attachmentUploadLimit(mime: string): number {
+  const type = mime.split(";", 1)[0]!.trim().toLowerCase();
+  return /^(image|audio|video)\//.test(type) || type === "application/pdf"
+    ? PROTOCOL_V4_LIMITS.attachmentMaxBytes
+    : PROTOCOL_V4_LIMITS.attachmentFileMaxBytes;
+}
