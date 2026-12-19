@@ -7,7 +7,7 @@
 ## 会话活动退出确认 SAC（2026-11-13）
 
 规格：[会话活动退出确认](../desktop/session-activity-close-confirmation.md)。候选：
-`packages/desktop/test/e2e/conversation-session/runtime/manual-review/pending/conversation-session-close-confirmation.test.ts`。
+Desktop E2E 目录已在 Web-only 裁剪中退役。历史路径保留作证据索引，但不再作为当前工程测试的必需文件。
 
 - SAC01 前台 Host/CLI 活动计数：候选用真实 V4 command 和受控 provider stream 检查 idle→running→stopped/natural-finish 的 `GetDesktopSessionActivity` 变化。两次标准 replay 均未到达断言：第一次卡在 onboarding 按钮不可点击，第二次构建 renderer 时因磁盘空间不足（`os error 112`）在用例启动前失败。运行证据待补。
 - SAC01 原生退出确认取消：只在 production 打包 Desktop 上触发真实 `app.quit()` 和同步 native dialog；普通 E2E test 后端会 skip。尚无 production 打包运行证据。

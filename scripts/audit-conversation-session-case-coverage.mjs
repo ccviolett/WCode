@@ -63,7 +63,6 @@ const GENERATED_MARKDOWN_DOCS = {
     "docs/testing/conversation-session-next-decision-review.md",
 };
 const MAIN_AUTOMATION_SPEC_PATH_PREFIXES = [
-  "packages/desktop/test/e2e/",
   // 修复原因：App 单测退役后不能继续接纳已删 UI 文件；正文退役说明不会移除机器索引。
   // A12 的自动化缺口记为 missing，保留的 CLI 证据仍按下列明确路径接纳。
   "apps/wcode-cli/packages/core/tests/",
@@ -74,6 +73,7 @@ const MAIN_AUTOMATION_SPEC_PATH_PREFIXES = [
   // 稳定制造；只接纳对应 focused suite，避免把整个 bootstrap tests 目录冒充 E2E 证据。
   "apps/wcode-cli/packages/bootstrap/tests/v4-gateway.test.ts",
 ];
+const RETIRED_AUTOMATION_SPEC_PATH_PREFIXES = ["packages/desktop/test/e2e/"];
 
 const DECISION_E2E_ROADMAP_STATUSES = [
   "blocked-by-product-decision",
@@ -393,21 +393,33 @@ function parseAutomationSpecs(markdown) {
   for (const row of parseMarkdownRows(markdown)) {
     const abbreviation = stripInlineCode(row.cells[0] ?? "");
     const specPath = stripInlineCode(row.cells[1] ?? "");
-    if (
-      !/^[A-Z]{2}$/.test(abbreviation) ||
-      !isMainAutomationSpecPath(specPath)
-    ) {
+    if (!/^[A-Z]{2}$/.test(abbreviation) || !isAutomationSpecPath(specPath)) {
       continue;
     }
-    specs.set(abbreviation, { abbreviation, line: row.line, path: specPath });
+    specs.set(abbreviation, {
+      abbreviation,
+      line: row.line,
+      path: specPath,
+      retired: isRetiredAutomationSpecPath(specPath),
+    });
   }
   return specs;
+}
+
+function isAutomationSpecPath(specPath) {
+  return isMainAutomationSpecPath(specPath) || isRetiredAutomationSpecPath(specPath);
 }
 
 function isMainAutomationSpecPath(specPath) {
   // 修复原因：auto compact retry 的稳定证据拆到 core runtime 单测后，
   // 主路径 coverage audit 不能再只承认 desktop E2E 文件。
   return MAIN_AUTOMATION_SPEC_PATH_PREFIXES.some((prefix) =>
+    specPath.startsWith(prefix),
+  );
+}
+
+function isRetiredAutomationSpecPath(specPath) {
+  return RETIRED_AUTOMATION_SPEC_PATH_PREFIXES.some((prefix) =>
     specPath.startsWith(prefix),
   );
 }
@@ -2156,6 +2168,7 @@ async function main() {
   const specFilesWithoutTests = [];
   const specFilesWithSkipOrOnly = [];
   for (const spec of automationSpecs.values()) {
+    if (spec.retired) continue;
     const absolutePath = resolve(REPO_ROOT, spec.path);
     if (!(await fileExists(spec.path))) {
       missingSpecFiles.push(spec.path);
@@ -2260,6 +2273,7 @@ async function main() {
   const faultSpecFilesWithoutTests = [];
   const faultSpecFilesWithSkipOrOnly = [];
   for (const spec of faultAutomationSpecs.values()) {
+    if (spec.retired) continue;
     const absolutePath = resolve(REPO_ROOT, spec.path);
     if (!(await fileExists(spec.path))) {
       faultMissingSpecFiles.push(spec.path);
