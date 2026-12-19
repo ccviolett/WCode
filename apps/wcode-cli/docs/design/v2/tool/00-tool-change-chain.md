@@ -1,5 +1,11 @@
 # Tool Change Chain Spec
 
+工作流历史的 V4 枚举响应只在网关限制 failureMessage 长度，保留 journal 原文、工具详情与可恢复判定。见 SPEC 004。
+
+工作流历史的 V4 枚举响应只在网关限制 `failureMessage` 长度，保留 journal 原文、工具详情与可恢复判定。见 [SPEC 004](../../../../../../spec/20261218_004_workflow_run_summary/)。
+
+CreateSession 可选 inheritPermissions 只请求同工作区单次权限快照。既有执行模式及 CreateWorkflow 会话许可由执行器读取，必须逐次经用户批准，模型不得指定授权内容。未请求时仍使用原创建行为。
+
 工具 schema、顺序与描述是固定字节（tools 段字节进入缓存前缀）：`@wcode/contracts` 里的工具 JSON Schema 都由
 `toToolJsonSchema` 生成，规则见下面「工具 JSON Schema 生成」；core 里的会话控制工具与 ReadTopicResource 直接调用
 zod 的 `toJSONSchema`，ReplyToChannel 的输入 schema 是手写的。属性声明顺序不变；ToolSearch 输入 schema 走同一入口。
